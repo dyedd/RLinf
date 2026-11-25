@@ -39,7 +39,7 @@ from rlinf.data.schema.embodied_types import (
 )
 from rlinf.hybrid_engines.weight_syncer import WeightSyncer
 from rlinf.models import get_model
-from rlinf.models.embodiment.base_policy import BasePolicy
+from rlinf.models.embodiment.base_policy import BasePolicy, PredictionKwargs
 from rlinf.scheduler import Channel, Cluster, Worker, split_channel_message
 from rlinf.utils.obs_compression import decompress_obs, infer_obs_batch_size
 from rlinf.utils.pinned_offload import pinned_offload_context
@@ -159,6 +159,7 @@ class MultiStepRolloutWorker(Worker):
         # (path, precision, and nested inference knobs). Eval-only is a no-op merge.
         rollout_model_config = OmegaConf.merge(self.model_cfg, self.cfg.rollout.model)
 
+        self.rollout_model_config = rollout_model_config
         self.hf_model: BasePolicy = get_model(rollout_model_config)
 
         if self.cfg.runner.get("ckpt_path", None):
@@ -180,6 +181,7 @@ class MultiStepRolloutWorker(Worker):
                 self.model_cfg,
                 rlt_feature_model_config=rlt_feature_model_config,
             )
+            self.expert_model_config = expert_model_config
             self.expert_model = get_model(expert_model_config)
 
             if self.cfg.runner.get("expert_ckpt_path", None):
@@ -501,17 +503,17 @@ class MultiStepRolloutWorker(Worker):
                 f"Beta schedule {self._dagger_sampling_params['beta_schedule']} is not implemented"
             )
 
-    @Worker.timer("predict")
-    def predict(
-        self, env_obs: dict[str, Any], mode: Literal["train", "eval"] = "train"
-    ) -> tuple[torch.Tensor, dict[str, Any]]:
+    def get_predict_action_kwargs(
+        self, policy_model: torch.nn.Module, model_config: DictConfig, mode: str
+    ) -> PredictionKwargs:
+        """Resolve prediction options on the policy used for this call."""
         kwargs = (
             self._train_sampling_params
             if mode == "train"
             else self._eval_sampling_params
         )
 
-        model_type = SupportedModel(self.model_cfg.model_type)
+        model_type = SupportedModel(model_config.model_type)
         if model_type in [
             SupportedModel.OPENPI,
             SupportedModel.PI0_FAST,
@@ -541,8 +543,17 @@ class MultiStepRolloutWorker(Worker):
             SupportedModel.FLOW_POLICY,
             SupportedModel.MLP_POLICY,
         ]:
-            kwargs["return_obs"] = not hasattr(self.hf_model, "q_head")
+            kwargs["return_obs"] = not hasattr(policy_model, "q_head")
 
+        predict_action_kwargs = getattr(policy_model, "predict_action_kwargs", None)
+        if predict_action_kwargs is None:
+            return kwargs
+        return predict_action_kwargs(mode=mode, default_kwargs=kwargs)
+
+    @Worker.timer("predict")
+    def predict(
+        self, env_obs: dict[str, Any], mode: Literal["train", "eval"] = "train"
+    ) -> tuple[torch.Tensor, dict[str, Any]]:
         only_save_expert = self.algorithm_cfg.get("dagger", {}).get(
             "only_save_expert", True
         )
@@ -559,13 +570,17 @@ class MultiStepRolloutWorker(Worker):
             if use_expert:
                 actions, result = self.expert_model.predict_action_batch(
                     env_obs=env_obs,
-                    **kwargs,
+                    **self.get_predict_action_kwargs(
+                        self.expert_model, self.expert_model_config, mode
+                    ),
                 )
                 expert_label_flag = True
             else:
                 actions, result = self.hf_model.predict_action_batch(
                     env_obs=env_obs,
-                    **kwargs,
+                    **self.get_predict_action_kwargs(
+                        self.hf_model, self.rollout_model_config, mode
+                    ),
                 )
 
             # Decide re-label or not
@@ -578,7 +593,9 @@ class MultiStepRolloutWorker(Worker):
             ):
                 _, expert_result = self.expert_model.predict_action_batch(
                     env_obs=env_obs,
-                    **kwargs,
+                    **self.get_predict_action_kwargs(
+                        self.expert_model, self.expert_model_config, mode
+                    ),
                 )
                 expert_forward_inputs = expert_result["forward_inputs"]
                 expert_target = expert_forward_inputs["model_action"]

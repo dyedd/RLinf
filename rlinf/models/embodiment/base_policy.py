@@ -18,6 +18,7 @@ from enum import Enum
 import torch
 
 TensorBatch = dict[str, torch.Tensor | dict[str, torch.Tensor] | list[str] | str | None]
+PredictionKwargs = dict[str, bool | int | float | str]
 
 
 class ForwardType(Enum):
@@ -100,6 +101,12 @@ class BasePolicy(ABC):
 
     def prepare_nft_reference_model(self) -> None:
         """Release state unused by NFT forward on a cached reference model."""
+
+    def predict_action_kwargs(
+        self, *, mode: str, default_kwargs: PredictionKwargs
+    ) -> PredictionKwargs:
+        """Return prediction options for this policy and rollout mode."""
+        return default_kwargs
 
     @abstractmethod
     def default_forward(self, **kwargs): ...

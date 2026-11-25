@@ -14,6 +14,7 @@
 
 from typing import Callable, Optional
 
+import torch
 from omegaconf import DictConfig
 
 from rlinf.config import (
@@ -26,6 +27,7 @@ from rlinf.scheduler import Worker
 
 ModelBuilder = Callable[[DictConfig, Optional[object]], object]
 _MODEL_REGISTRY: dict[str, ModelBuilder] = {}
+_MODEL_BUILDERS_OWN_SETUP: dict[str, bool] = {}
 
 
 def register_model(
@@ -33,7 +35,8 @@ def register_model(
     model_builder: ModelBuilder,
     category: str = "embodied",
     force: bool = False,
-):
+    builder_owns_setup: bool = False,
+) -> None:
     """Register a model builder for cfg.model_type."""
     if not model_type:
         raise ValueError("model_type must be a non-empty string.")
@@ -45,6 +48,7 @@ def register_model(
             "Set force=True to override it."
         )
     _MODEL_REGISTRY[model_type] = model_builder
+    _MODEL_BUILDERS_OWN_SETUP[model_type] = builder_owns_setup
     SupportedModel.register(model_type, force=force)
     model_kind = SupportedModel(model_type)
     if category == "embodied":
@@ -54,6 +58,11 @@ def register_model(
 
 
 def _register_builtin_models():
+    def _build_loongforge(cfg: DictConfig, torch_dtype: torch.dtype) -> torch.nn.Module:
+        from rlinf.models.embodiment.loongforge.policy import get_model
+
+        return get_model(cfg, torch_dtype)
+
     def _build_openvla(cfg: DictConfig, torch_dtype):
         from rlinf.models.embodiment.openvla import get_model
 
@@ -373,6 +382,13 @@ def _register_builtin_models():
         category="embodied",
         force=True,
     )
+    register_model(
+        SupportedModel.LOONGFORGE.value,
+        _build_loongforge,
+        category="embodied",
+        force=True,
+        builder_owns_setup=True,
+    )
 
 
 _register_builtin_models()
@@ -386,6 +402,8 @@ def get_model(cfg: DictConfig):
 
     torch_dtype = torch_dtype_from_precision(cfg.precision)
     model = model_builder(cfg, torch_dtype)
+    if _MODEL_BUILDERS_OWN_SETUP[model_type]:
+        return model
 
     if (
         Worker.torch_platform is not None
