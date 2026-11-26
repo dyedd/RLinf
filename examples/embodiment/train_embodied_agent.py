@@ -22,7 +22,9 @@ from omegaconf.omegaconf import OmegaConf
 from rlinf.config import validate_cfg
 from rlinf.runners.embodied_runner import EmbodiedRunner
 from rlinf.scheduler import Cluster
+from rlinf.scheduler.cluster import load_user_extension_module
 from rlinf.utils.placement import HybridComponentPlacement
+from rlinf.workers.actor.backend import get_embodied_backend
 from rlinf.workers.env.env_worker import EnvWorker
 from rlinf.workers.reward import EmbodiedAPIRewardWorker, EmbodiedRewardWorker
 
@@ -35,7 +37,8 @@ _REWARD_SERVER_COMPONENT_NAME = "reward_server"
     version_base="1.1", config_path="config", config_name="maniskill_ppo_openvlaoft"
 )
 def main(cfg) -> None:
-    cfg = validate_cfg(cfg)
+    load_user_extension_module()
+    cfg = validate_cfg(cfg, is_async=False)
     print(json.dumps(OmegaConf.to_container(cfg, resolve=True), indent=2))
 
     cluster = Cluster(
@@ -47,7 +50,10 @@ def main(cfg) -> None:
     actor_placement = component_placement.get_strategy("actor")
     use_training_pipeline = bool(cfg.runner.get("use_training_pipeline", False))
 
-    if cfg.algorithm.loss_type == "embodied_sac":
+    backend = get_embodied_backend(cfg.actor.training_backend)
+    if backend is not None:
+        actor_worker_cls = backend.actor_selector(cfg)
+    elif cfg.algorithm.loss_type == "embodied_sac":
         if use_training_pipeline:
             raise ValueError(
                 "runner.use_training_pipeline=True is not supported for embodied_sac."

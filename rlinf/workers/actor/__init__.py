@@ -12,12 +12,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 from omegaconf import DictConfig
 
-from rlinf.scheduler.worker.worker import Worker
+from rlinf.workers.actor.backend import get_embodied_backend
+
+if TYPE_CHECKING:
+    from rlinf.scheduler.worker.worker import Worker
 
 
 def get_actor_worker(cfg: DictConfig) -> type[Worker]:
+    if cfg.runner.get("task_type", None) == "embodied":
+        backend = get_embodied_backend(cfg.actor.training_backend)
+        if backend is not None:
+            return backend.actor_selector(cfg)
     if cfg.actor.training_backend == "fsdp":
         if cfg.runner.get("task_type", None) == "embodied" and cfg.runner.get(
             "use_training_pipeline", False

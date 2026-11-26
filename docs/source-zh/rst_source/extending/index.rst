@@ -60,6 +60,12 @@
 
       添加 Megatron-Bridge 与权重同步工作流。
 
+   .. grid-item-card:: LoongForge 引擎
+      :link: loongforge
+      :link-type: doc
+
+      用 LoongForge 的 DDP/FSDP2 引擎训练 LF policy。
+
 .. toctree::
    :hidden:
 
@@ -71,4 +77,5 @@
    Megatron 新模型 <new_model_megatron>
    SGLang 具身模型 <sglang_embodied_model>
    新 SFT 模型 <new_model_sft>
+   LoongForge 引擎 <loongforge>
    高级集成 <advanced-integrations/index>

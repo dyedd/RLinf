@@ -64,6 +64,12 @@ SFT, then use Advanced Integrations for backend integration and weight transport
 
       Add Megatron-Bridge and weight synchronization workflows.
 
+   .. grid-item-card:: LoongForge Engine
+      :link: loongforge
+      :link-type: doc
+
+      Train LF policies with LoongForge's DDP/FSDP2 engine.
+
 .. toctree::
    :hidden:
 
@@ -75,4 +81,5 @@ SFT, then use Advanced Integrations for backend integration and weight transport
    New Model with Megatron <new_model_megatron>
    SGLang Embodied Model <sglang_embodied_model>
    New SFT Model <new_model_sft>
+   LoongForge Engine <loongforge>
    Advanced Integrations <advanced-integrations/index>
