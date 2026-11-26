@@ -13,9 +13,12 @@
 # limitations under the License.
 
 import os
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, contextmanager
 
 import numpy as np
 import torch
+from torch import nn
 
 from rlinf.algorithms.diffusion.nft import (
     build_nft_schedule,
@@ -26,7 +29,7 @@ from rlinf.algorithms.diffusion.nft import (
     update_nft_ema,
 )
 from rlinf.models.embodiment.base_policy import ForwardType
-from rlinf.scheduler.worker.worker import Worker
+from rlinf.scheduler.worker.worker import Worker, WorkerMeta
 from rlinf.utils.distributed import all_reduce_dict
 from rlinf.utils.metric_utils import append_to_dict
 from rlinf.utils.nested_dict_process import (
@@ -39,7 +42,7 @@ from rlinf.utils.utils import clear_memory
 from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
 
 
-class EmbodiedNFTFSDPPolicy(EmbodiedFSDPActor):
+class NFTMethods(metaclass=WorkerMeta):
     """Embodied FSDP policy worker for NFT with off-policy support."""
 
     # =======================================================================
@@ -50,6 +53,250 @@ class EmbodiedNFTFSDPPolicy(EmbodiedFSDPActor):
         """Initialize actor and rollout model state for off-policy support."""
         super().init_worker()
         self.init_rollout_model()
+
+    def _get_current_nft_tau(self) -> float:
+        """Return the rollout EMA update rate for this actor version."""
+        return get_nft_tau(
+            self.cfg.algorithm.get("nft_tau", 1.0), int(getattr(self, "version", 0))
+        )
+
+    # =======================================================================
+    # Training Loop & Data Preprocessing
+    # =======================================================================
+
+    @Worker.timer("run_training")
+    def run_training(self) -> dict:
+        """Run NFT training with off-policy decay support."""
+        tau = self._get_current_nft_tau()
+        if tau >= 1.0:
+            # On-policy: load model immediately since precompute doesn't
+            # need a ref model and the model is used throughout.
+            if self.is_weight_offloaded:
+                self.load_param_and_grad(self.device)
+            if self.is_optimizer_offloaded:
+                self.load_optimizer(self.device)
+
+        self.model.train()
+        rollout_size = (
+            self.rollout_batch["prev_logprobs"].shape[0]
+            * self.rollout_batch["prev_logprobs"].shape[1]
+        )
+        g = torch.Generator()
+        g.manual_seed(self.cfg.actor.seed + self._rank)
+        shuffle_id = torch.randperm(rollout_size, generator=g)
+
+        with torch.no_grad():
+            self.rollout_batch = process_nested_dict_for_train(
+                self.rollout_batch, shuffle_id
+            )
+            self._precompute_nft_training_inputs()
+
+        if tau < 1.0:
+            # Off-policy: defer loading the training model until *after*
+            # precompute.  During precompute (_recompute_v_old), the training
+            # model is offloaded to make room for the ref model, so loading
+            # it at the top would be immediately undone — a wasted GPU→CPU→GPU
+            # round trip.  By deferring, the model stays on CPU through the
+            # entire precompute phase and is only loaded when training begins.
+            if self.is_weight_offloaded:
+                self.load_param_and_grad(self.device)
+            if self.is_optimizer_offloaded:
+                self.load_optimizer(self.device)
+
+        assert (
+            self.cfg.actor.global_batch_size
+            % (self.cfg.actor.micro_batch_size * self._world_size)
+            == 0
+        ), "global_batch_size is not divisible by micro_batch_size * world_size"
+
+        self.gradient_accumulation = (
+            self.cfg.actor.global_batch_size
+            // self.cfg.actor.micro_batch_size
+            // self._world_size
+        )
+
+        rollout_size = self.rollout_batch["prev_logprobs"].size(0)
+        batch_size_per_rank = self.cfg.actor.global_batch_size // self._world_size
+        assert rollout_size % batch_size_per_rank == 0, (
+            f"{rollout_size} is not divisible by {batch_size_per_rank}"
+        )
+        metrics = {}
+        update_epoch = self.cfg.algorithm.get("update_epoch", 1)
+        for _ in range(update_epoch):
+            rollout_dataloader_iter = split_dict_to_chunk(
+                self.rollout_batch,
+                rollout_size // batch_size_per_rank,
+            )
+            for train_global_batch in rollout_dataloader_iter:
+                train_global_batch_size = train_global_batch["prev_logprobs"].shape[0]
+                assert (
+                    train_global_batch_size
+                    == self.cfg.actor.global_batch_size
+                    // torch.distributed.get_world_size()
+                )
+                assert train_global_batch_size % self.cfg.actor.micro_batch_size == 0, (
+                    f"{train_global_batch_size=}, {self.cfg.actor.micro_batch_size}"
+                )
+
+                train_micro_batch = split_dict_to_chunk(
+                    train_global_batch,
+                    train_global_batch_size // self.cfg.actor.micro_batch_size,
+                )
+
+                self.optimizer.zero_grad()
+                for idx, batch in enumerate(train_micro_batch):
+                    batch = put_tensor_device(
+                        batch,
+                        f"{Worker.torch_device_type}:{int(os.environ['LOCAL_RANK'])}",
+                    )
+                    with self.before_micro_batch(
+                        self.model,
+                        is_last_micro_batch=(idx + 1) == self.gradient_accumulation,
+                    ):
+                        loss, metrics_data = self.nft_forward_and_loss(batch)
+
+                        if self.enable_sft_co_train:
+                            loss = self._train_sft_epoch(metrics_data, loss)
+
+                        loss /= self.gradient_accumulation
+                        self.backward(loss)
+
+                    metrics_data["actor/total_loss"] = loss.detach().item()
+                    append_to_dict(metrics, metrics_data)
+                    # avoid gpu memory leak
+                    train_micro_batch[idx] = None
+                    del batch, loss, metrics_data
+
+                self.torch_platform.empty_cache()
+
+                grad_norm, lr_list = self.optimizer_step()
+                data = {
+                    "actor/grad_norm": grad_norm,
+                    "actor/lr": lr_list[0],
+                }
+                if len(lr_list) > 1:
+                    data["critic/lr"] = lr_list[1]
+                append_to_dict(metrics, data)
+        # put LR scheduler step here
+        self.step_scheduler()
+        self.soft_update_rollout_model()
+        self.optimizer.zero_grad()
+        clear_memory()
+        mean_metric_dict = {key: np.mean(value) for key, value in metrics.items()}
+        mean_metric_dict = all_reduce_dict(
+            mean_metric_dict, op=torch.distributed.ReduceOp.AVG
+        )
+        return mean_metric_dict
+
+    def _precompute_nft_training_inputs(self) -> None:
+        """Prepare NFT training tensors before the update loop."""
+        forward_inputs = self.rollout_batch["forward_inputs"]
+        xcur_source = self.cfg.algorithm.get("nft_xcur_source", "rollout")
+        num_steps = self.get_nft_num_steps()
+        recompute_v = bool(self.cfg.algorithm.get("recompute_v", False))
+
+        if xcur_source == "resample":
+            # Resample step indices and interpolate xcur from x0
+            x0 = forward_inputs["nft_x0"]
+            xcur, step_indices = resample_nft_inputs(x0, num_steps)
+            forward_inputs["nft_xcur"] = xcur
+            forward_inputs["nft_step_index"] = step_indices
+            recompute_v = True  # must recompute v_old for resampled xcur
+
+        if recompute_v:
+            # recompute v_old: always for resample, opt-in for rollout
+            xcur = forward_inputs["nft_xcur"]
+            step_indices = forward_inputs["nft_step_index"]
+            _, t = build_nft_schedule(
+                step_indices, xcur.device, xcur.dtype, num_steps=num_steps
+            )
+            forward_inputs["nft_v"] = self._recompute_v_old(forward_inputs, xcur, t)
+
+    # =======================================================================
+    # NFT Forward & Loss
+    # =======================================================================
+
+    def nft_forward_and_loss(
+        self, batch: dict
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        """Run the actor forward pass and evaluate the NFT tensor objective."""
+        forward_inputs = batch["forward_inputs"]
+        x_t = forward_inputs["nft_xcur"]
+        schedule, timesteps = build_nft_schedule(
+            forward_inputs["nft_step_index"],
+            x_t.device,
+            x_t.dtype,
+            num_steps=self.get_nft_num_steps(),
+        )
+        with self.forward_context():
+            output = self.forward_model(
+                {
+                    "forward_type": ForwardType.NFT,
+                    "forward_inputs": forward_inputs,
+                    "nft_inputs": {"x_t": x_t, "timesteps": timesteps},
+                    "compute_values": False,
+                }
+            )
+        loss, metrics = compute_nft_loss(
+            output["v_theta"],
+            forward_inputs,
+            batch["advantages"],
+            batch["loss_mask"],
+            schedule=schedule,
+            config=self.cfg.algorithm,
+        )
+        metrics["actor/nft_tau"] = self._get_current_nft_tau()
+        return loss, metrics
+
+    def _slice_forward_inputs(self, forward_inputs: dict, start: int, end: int) -> dict:
+        """Slice nested forward inputs along the batch dimension."""
+        ret = {}
+        for key, value in forward_inputs.items():
+            if isinstance(value, torch.Tensor):
+                ret[key] = value[start:end]
+            elif isinstance(value, dict):
+                ret[key] = self._slice_forward_inputs(value, start, end)
+            else:
+                ret[key] = value
+        return ret
+
+    def _recompute_v_old(
+        self,
+        forward_inputs: dict,
+        xcur: torch.Tensor,
+        t: torch.Tensor,
+    ) -> torch.Tensor:
+        """Recompute the old velocity with the rollout model."""
+        micro_bs = self.cfg.actor.micro_batch_size
+        v_old_buffer = []
+        with self.nft_reference_context() as ref_model:
+            with torch.no_grad():
+                for start in range(0, xcur.shape[0], micro_bs):
+                    end = min(start + micro_bs, xcur.shape[0])
+                    fi_slice = put_tensor_device(
+                        self._slice_forward_inputs(forward_inputs, start, end),
+                        self.device,
+                    )
+                    out = self.forward_model(
+                        {
+                            "forward_type": ForwardType.NFT,
+                            "forward_inputs": fi_slice,
+                            "nft_inputs": {
+                                "x_t": xcur[start:end].to(device=self.device),
+                                "timesteps": t[start:end].to(device=self.device),
+                            },
+                            "compute_values": False,
+                        },
+                        model=ref_model,
+                    )
+                    v_old_buffer.append(out["v_theta"].detach().cpu())
+        return torch.cat(v_old_buffer, dim=0).to(xcur.device)
+
+
+class EmbodiedNFTFSDPPolicy(NFTMethods, EmbodiedFSDPActor):
+    def get_nft_num_steps(self) -> int:
+        """Return the native policy's NFT schedule length."""
+        return self.get_policy_model().config.num_steps
 
     def offload_param_and_grad(self, offload_grad: bool = False) -> None:
         """Override to also offload ``rollout_model_state_dict`` to CPU.
@@ -174,12 +421,6 @@ class EmbodiedNFTFSDPPolicy(EmbodiedFSDPActor):
                     self.rollout_model_state_dict[key] = state[key]
         self._cached_ref_model = None
 
-    def _get_current_nft_tau(self) -> float:
-        """Return the rollout EMA update rate for this actor version."""
-        return get_nft_tau(
-            self.cfg.algorithm.get("nft_tau", 1.0), int(getattr(self, "version", 0))
-        )
-
     def get_rollout_state_dict(self) -> dict:
         """Return EMA cache when tau<1, otherwise defer to the on-policy parent behavior."""
         if self._get_current_nft_tau() < 1.0:
@@ -194,275 +435,55 @@ class EmbodiedNFTFSDPPolicy(EmbodiedFSDPActor):
         current = self.get_model_state_dict(cpu_offload=False, full_state_dict=True)
         update_nft_ema(self.rollout_model_state_dict, current, tau)
 
-    # =======================================================================
-    # Training Loop & Data Preprocessing
-    # =======================================================================
+    def nft_reference_context(self) -> AbstractContextManager[nn.Module]:
+        """Provide the native NFT reference and its residency lifecycle."""
 
-    @Worker.timer("run_training")
-    def run_training(self) -> dict:
-        """Run NFT training with off-policy decay support."""
-        tau = self._get_current_nft_tau()
-        if tau >= 1.0:
-            # On-policy: load model immediately since precompute doesn't
-            # need a ref model and the model is used throughout.
-            if self.is_weight_offloaded:
-                self.load_param_and_grad(self.device)
-            if self.is_optimizer_offloaded:
-                self.load_optimizer(self.device)
+        @contextmanager
+        def reference_context() -> Iterator[nn.Module]:
+            training_was_on_device = False
+            cleanup_rollout_model = False
 
-        self.model.train()
-        rollout_size = (
-            self.rollout_batch["prev_logprobs"].shape[0]
-            * self.rollout_batch["prev_logprobs"].shape[1]
-        )
-        g = torch.Generator()
-        g.manual_seed(self.cfg.actor.seed + self._rank)
-        shuffle_id = torch.randperm(rollout_size, generator=g)
+            tau = self._get_current_nft_tau()
+            if tau >= 1.0:
+                # On-policy: use training model directly
+                ref_model = self.model
+            else:
+                # Off-policy: use a cached ref model with lagged rollout weights.
+                # The model is built once and reused across iterations; only
+                # load_state_dict + to(device) is needed each time.
+                training_was_on_device = not self.is_weight_offloaded
+                if training_was_on_device:
+                    self.offload_param_and_grad()
+                    clear_memory()
 
-        with torch.no_grad():
-            self.rollout_batch = process_nested_dict_for_train(
-                self.rollout_batch, shuffle_id
-            )
-            self._precompute_nft_training_inputs()
-
-        if tau < 1.0:
-            # Off-policy: defer loading the training model until *after*
-            # precompute.  During precompute (_recompute_v_old), the training
-            # model is offloaded to make room for the ref model, so loading
-            # it at the top would be immediately undone — a wasted GPU→CPU→GPU
-            # round trip.  By deferring, the model stays on CPU through the
-            # entire precompute phase and is only loaded when training begins.
-            if self.is_weight_offloaded:
-                self.load_param_and_grad(self.device)
-            if self.is_optimizer_offloaded:
-                self.load_optimizer(self.device)
-
-        assert (
-            self.cfg.actor.global_batch_size
-            % (self.cfg.actor.micro_batch_size * self._world_size)
-            == 0
-        ), "global_batch_size is not divisible by micro_batch_size * world_size"
-
-        self.gradient_accumulation = (
-            self.cfg.actor.global_batch_size
-            // self.cfg.actor.micro_batch_size
-            // self._world_size
-        )
-
-        rollout_size = self.rollout_batch["prev_logprobs"].size(0)
-        batch_size_per_rank = self.cfg.actor.global_batch_size // self._world_size
-        assert rollout_size % batch_size_per_rank == 0, (
-            f"{rollout_size} is not divisible by {batch_size_per_rank}"
-        )
-        metrics = {}
-        update_epoch = self.cfg.algorithm.get("update_epoch", 1)
-        for _ in range(update_epoch):
-            rollout_dataloader_iter = split_dict_to_chunk(
-                self.rollout_batch,
-                rollout_size // batch_size_per_rank,
-            )
-            for train_global_batch in rollout_dataloader_iter:
-                train_global_batch_size = train_global_batch["prev_logprobs"].shape[0]
-                assert (
-                    train_global_batch_size
-                    == self.cfg.actor.global_batch_size
-                    // torch.distributed.get_world_size()
-                )
-                assert train_global_batch_size % self.cfg.actor.micro_batch_size == 0, (
-                    f"{train_global_batch_size=}, {self.cfg.actor.micro_batch_size}"
-                )
-
-                train_micro_batch = split_dict_to_chunk(
-                    train_global_batch,
-                    train_global_batch_size // self.cfg.actor.micro_batch_size,
-                )
-
-                self.optimizer.zero_grad()
-                for idx, batch in enumerate(train_micro_batch):
-                    batch = put_tensor_device(
-                        batch,
-                        f"{Worker.torch_device_type}:{int(os.environ['LOCAL_RANK'])}",
+                if self._cached_ref_model is None:
+                    ref_model = self.model_provider_func()
+                    ref_config = getattr(ref_model, "config", None)
+                    # Compiling the reference model adds repeated compilation and cache overhead.
+                    if hasattr(ref_config, "compile_transformer_forward"):
+                        ref_config.compile_transformer_forward = False
+                    ref_model.eval()
+                    ref_model.requires_grad_(False)
+                    prepare_reference = getattr(
+                        ref_model, "prepare_nft_reference_model", None
                     )
-                    backward_ctx = self.before_micro_batch(
-                        self.model,
-                        is_last_micro_batch=(idx + 1) == self.gradient_accumulation,
-                    )
+                    if callable(prepare_reference):
+                        prepare_reference()
+                    self._cached_ref_model = ref_model
+                else:
+                    ref_model = self._cached_ref_model
 
-                    loss, metrics_data = self.nft_forward_and_loss(batch)
+                ref_model.load_state_dict(self.get_rollout_state_dict(), strict=False)
+                ref_model.to(self.device)
+                cleanup_rollout_model = True
 
-                    if self.enable_sft_co_train:
-                        loss = self._train_sft_epoch(metrics_data, loss)
+            yield ref_model
 
-                    loss /= self.gradient_accumulation
-                    with backward_ctx:
-                        self.grad_scaler.scale(loss).backward()
-
-                    metrics_data["actor/total_loss"] = loss.detach().item()
-                    append_to_dict(metrics, metrics_data)
-                    # avoid gpu memory leak
-                    train_micro_batch[idx] = None
-                    del batch, loss, metrics_data
-
-                self.torch_platform.empty_cache()
-
-                grad_norm, lr_list = self.optimizer_step()
-                data = {
-                    "actor/grad_norm": grad_norm,
-                    "actor/lr": lr_list[0],
-                }
-                if len(lr_list) > 1:
-                    data["critic/lr"] = lr_list[1]
-                append_to_dict(metrics, data)
-        # put LR scheduler step here
-        self.lr_scheduler.step()
-        self.soft_update_rollout_model()
-        self.optimizer.zero_grad()
-        clear_memory()
-        mean_metric_dict = {key: np.mean(value) for key, value in metrics.items()}
-        mean_metric_dict = all_reduce_dict(
-            mean_metric_dict, op=torch.distributed.ReduceOp.AVG
-        )
-        return mean_metric_dict
-
-    def _precompute_nft_training_inputs(self) -> None:
-        """Prepare NFT training tensors before the update loop."""
-        forward_inputs = self.rollout_batch["forward_inputs"]
-        xcur_source = self.cfg.algorithm.get("nft_xcur_source", "rollout")
-        num_steps = self.model.config.num_steps
-        recompute_v = bool(self.cfg.algorithm.get("recompute_v", False))
-
-        if xcur_source == "resample":
-            # Resample step indices and interpolate xcur from x0
-            x0 = forward_inputs["nft_x0"]
-            xcur, step_indices = resample_nft_inputs(x0, num_steps)
-            forward_inputs["nft_xcur"] = xcur
-            forward_inputs["nft_step_index"] = step_indices
-            recompute_v = True  # must recompute v_old for resampled xcur
-
-        if recompute_v:
-            # recompute v_old: always for resample, opt-in for rollout
-            xcur = forward_inputs["nft_xcur"]
-            step_indices = forward_inputs["nft_step_index"]
-            _, t = build_nft_schedule(
-                step_indices, xcur.device, xcur.dtype, num_steps=num_steps
-            )
-            forward_inputs["nft_v"] = self._recompute_v_old(forward_inputs, xcur, t)
-
-    def _recompute_v_old(
-        self,
-        forward_inputs: dict,
-        xcur: torch.Tensor,
-        t: torch.Tensor,
-    ) -> torch.Tensor:
-        """Recompute the old velocity with the rollout model."""
-        micro_bs = self.cfg.actor.micro_batch_size
-        v_old_buffer = []
-        training_was_on_device = False
-        cleanup_rollout_model = False
-
-        tau = self._get_current_nft_tau()
-        if tau >= 1.0:
-            # On-policy: use training model directly
-            ref_model = self.model
-        else:
-            # Off-policy: use a cached ref model with lagged rollout weights.
-            # The model is built once and reused across iterations; only
-            # load_state_dict + to(device) is needed each time.
-            training_was_on_device = not self.is_weight_offloaded
-            if training_was_on_device:
-                self.offload_param_and_grad()
+            if cleanup_rollout_model:
+                with pinned_offload_context():
+                    self._cached_ref_model.to("cpu")
                 clear_memory()
+                if training_was_on_device:
+                    self.load_param_and_grad(self.device)
 
-            if self._cached_ref_model is None:
-                ref_model = self.model_provider_func()
-                ref_config = getattr(ref_model, "config", None)
-                # Compiling the reference model adds repeated compilation and cache overhead.
-                if hasattr(ref_config, "compile_transformer_forward"):
-                    ref_config.compile_transformer_forward = False
-                ref_model.eval()
-                ref_model.requires_grad_(False)
-                prepare_reference = getattr(
-                    ref_model, "prepare_nft_reference_model", None
-                )
-                if callable(prepare_reference):
-                    prepare_reference()
-                self._cached_ref_model = ref_model
-            else:
-                ref_model = self._cached_ref_model
-
-            ref_model.load_state_dict(self.get_rollout_state_dict(), strict=False)
-            ref_model.to(self.device)
-            cleanup_rollout_model = True
-
-        with torch.no_grad():
-            for start in range(0, xcur.shape[0], micro_bs):
-                end = min(start + micro_bs, xcur.shape[0])
-                fi_slice = put_tensor_device(
-                    self._slice_forward_inputs(forward_inputs, start, end),
-                    self.device,
-                )
-                out = ref_model(
-                    forward_type=ForwardType.NFT,
-                    forward_inputs=fi_slice,
-                    nft_inputs={
-                        "x_t": xcur[start:end].to(device=self.device),
-                        "timesteps": t[start:end].to(device=self.device),
-                    },
-                    compute_values=False,
-                )
-                v_old_buffer.append(out["v_theta"].detach().cpu())
-
-        if cleanup_rollout_model:
-            with pinned_offload_context():
-                self._cached_ref_model.to("cpu")
-            clear_memory()
-            if training_was_on_device:
-                self.load_param_and_grad(self.device)
-
-        return torch.cat(v_old_buffer, dim=0).to(xcur.device)
-
-    # =======================================================================
-    # NFT Forward & Loss
-    # =======================================================================
-
-    def nft_forward_and_loss(
-        self, batch: dict
-    ) -> tuple[torch.Tensor, dict[str, float]]:
-        """Run the actor forward pass and evaluate the NFT tensor objective."""
-        forward_inputs = batch["forward_inputs"]
-        x_t = forward_inputs["nft_xcur"]
-        schedule, timesteps = build_nft_schedule(
-            forward_inputs["nft_step_index"],
-            x_t.device,
-            x_t.dtype,
-            num_steps=self.model.config.num_steps,
-        )
-        with self.amp_context:
-            output = self.model(
-                forward_type=ForwardType.NFT,
-                forward_inputs=forward_inputs,
-                nft_inputs={"x_t": x_t, "timesteps": timesteps},
-                compute_values=False,
-            )
-        loss, metrics = compute_nft_loss(
-            output["v_theta"],
-            forward_inputs,
-            batch["advantages"],
-            batch["loss_mask"],
-            schedule=schedule,
-            config=self.cfg.algorithm,
-        )
-        metrics["actor/nft_tau"] = self._get_current_nft_tau()
-        return loss, metrics
-
-    def _slice_forward_inputs(self, forward_inputs: dict, start: int, end: int) -> dict:
-        """Slice nested forward inputs along the batch dimension."""
-        ret = {}
-        for key, value in forward_inputs.items():
-            if isinstance(value, torch.Tensor):
-                ret[key] = value[start:end]
-            elif isinstance(value, dict):
-                ret[key] = self._slice_forward_inputs(value, start, end)
-            else:
-                ret[key] = value
-        return ret
+        return reference_context()

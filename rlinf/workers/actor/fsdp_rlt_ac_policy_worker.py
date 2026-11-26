@@ -22,6 +22,7 @@ from rlinf.algorithms.rlt.transition import use_simulator_transition_replay
 from rlinf.data.schema.embodied_types import Trajectory
 from rlinf.models.embodiment.base_policy import ForwardType
 from rlinf.scheduler import Worker
+from rlinf.scheduler.worker.worker import WorkerMeta
 from rlinf.utils.distributed import all_reduce_dict
 from rlinf.utils.metric_utils import (
     append_to_dict,
@@ -225,10 +226,7 @@ class RLTACLossMixin:
         return bc_weight, q_weight, metrics
 
     def _next_actions_for_critic_target(self, next_obs):
-        return self.model(
-            forward_type=ForwardType.SAC,
-            obs=next_obs,
-        )
+        return self.forward_model({"forward_type": ForwardType.SAC, "obs": next_obs})
 
     @Worker.timer("forward_critic")
     def forward_critic(self, batch):
@@ -251,19 +249,24 @@ class RLTACLossMixin:
             next_actions, _, _ = self._next_actions_for_critic_target(next_obs)
 
             if not use_crossq:
-                all_qf_next_target = self.target_model(
-                    forward_type=ForwardType.SAC_Q,
-                    obs=next_obs,
-                    actions=next_actions,
+                all_qf_next_target = self.forward_model(
+                    {
+                        "forward_type": ForwardType.SAC_Q,
+                        "obs": next_obs,
+                        "actions": next_actions,
+                    },
+                    model=self.target_model,
                 )
                 q_next = self._min_twin_q(all_qf_next_target)
             else:
-                _, all_qf_next = self.model(
-                    forward_type=ForwardType.CROSSQ_Q,
-                    obs=curr_obs,
-                    actions=actions,
-                    next_obs=next_obs,
-                    next_actions=next_actions,
+                _, all_qf_next = self.forward_model(
+                    {
+                        "forward_type": ForwardType.CROSSQ_Q,
+                        "obs": curr_obs,
+                        "actions": actions,
+                        "next_obs": next_obs,
+                        "next_actions": next_actions,
+                    }
                 )
                 q_next = self._min_twin_q(all_qf_next.detach())
 
@@ -278,18 +281,18 @@ class RLTACLossMixin:
                 raise NotImplementedError(f"{bootstrap_type=} is not supported!")
 
         if not use_crossq:
-            all_data_q_values = self.model(
-                forward_type=ForwardType.SAC_Q,
-                obs=curr_obs,
-                actions=actions,
+            all_data_q_values = self.forward_model(
+                {"forward_type": ForwardType.SAC_Q, "obs": curr_obs, "actions": actions}
             )
         else:
-            all_data_q_values, _ = self.model(
-                forward_type=ForwardType.CROSSQ_Q,
-                obs=curr_obs,
-                actions=actions,
-                next_obs=next_obs,
-                next_actions=next_actions,
+            all_data_q_values, _ = self.forward_model(
+                {
+                    "forward_type": ForwardType.CROSSQ_Q,
+                    "obs": curr_obs,
+                    "actions": actions,
+                    "next_obs": next_obs,
+                    "next_actions": next_actions,
+                }
             )
 
         target_q_values = target_q_values.to(dtype=all_data_q_values.dtype)
@@ -306,31 +309,37 @@ class RLTACLossMixin:
         reference_dropout_prob = float(
             self.cfg.algorithm.get("reference_dropout_prob", 0.0)
         )
-        pi, log_pi, _ = self.model(
-            forward_type=ForwardType.SAC,
-            obs=curr_obs,
-            apply_reference_dropout=True,
-            reference_dropout_prob=reference_dropout_prob,
+        pi, log_pi, _ = self.forward_model(
+            {
+                "forward_type": ForwardType.SAC,
+                "obs": curr_obs,
+                "apply_reference_dropout": True,
+                "reference_dropout_prob": reference_dropout_prob,
+            }
         )
         if log_pi.ndim == 1:
             log_pi = log_pi.unsqueeze(-1)
         log_pi = log_pi.sum(dim=-1, keepdim=True)
 
         if not use_crossq:
-            all_qf_pi = self.model(
-                forward_type=ForwardType.SAC_Q,
-                obs=curr_obs,
-                actions=pi,
-                detach_encoder=True,
+            all_qf_pi = self.forward_model(
+                {
+                    "forward_type": ForwardType.SAC_Q,
+                    "obs": curr_obs,
+                    "actions": pi,
+                    "detach_encoder": True,
+                }
             )
         else:
-            all_qf_pi, _ = self.model(
-                forward_type=ForwardType.CROSSQ_Q,
-                obs=curr_obs,
-                actions=pi,
-                next_obs=None,
-                next_actions=None,
-                detach_encoder=True,
+            all_qf_pi, _ = self.forward_model(
+                {
+                    "forward_type": ForwardType.CROSSQ_Q,
+                    "obs": curr_obs,
+                    "actions": pi,
+                    "next_obs": None,
+                    "next_actions": None,
+                    "detach_encoder": True,
+                }
             )
 
         num_q_values = all_qf_pi.shape[-1]
@@ -669,7 +678,7 @@ class RLTACReplayMixin:
         self.total_episodes_added += completed
 
 
-class RLTACFSDPPolicy(RLTACLossMixin, RLTACReplayMixin, EmbodiedSACFSDPPolicy):
+class RLTACMethods(metaclass=WorkerMeta):
     """Synchronous RLT AC worker with transition replay and warmup scheduling."""
 
     def __init__(self, cfg):
@@ -889,9 +898,7 @@ class RLTACFSDPPolicy(RLTACLossMixin, RLTACReplayMixin, EmbodiedSACFSDPPolicy):
         return mean_metric_dict
 
 
-class AsyncRLTACFSDPPolicy(
-    RLTACLossMixin, RLTACReplayMixin, AsyncEmbodiedSACFSDPPolicy
-):
+class AsyncRLTACMethods(metaclass=WorkerMeta):
     def __init__(self, cfg):
         super().__init__(cfg)
         self.rlt_schedule_cfg = cfg.algorithm.get("rlt_schedule", {}) or {}
@@ -912,11 +919,11 @@ class AsyncRLTACFSDPPolicy(
 
     def _global_rlt_counters(self) -> dict[str, float]:
         """Reuse the shared sync/async RLT counter reduction contract."""
-        return RLTACFSDPPolicy._global_rlt_counters(self)
+        return RLTACMethods._global_rlt_counters(self)
 
     def _rlt_updates_to_run(self) -> tuple[int, dict[str, float]]:
         """Reuse the shared sync/async RLT update-budget calculation."""
-        return RLTACFSDPPolicy._rlt_updates_to_run(self)
+        return RLTACMethods._rlt_updates_to_run(self)
 
     def _drain_received_trajectories(self, max_trajectories: int | None = None):
         if getattr(self, "_recv_queue", None) is None:
@@ -1006,3 +1013,15 @@ class AsyncRLTACFSDPPolicy(
         if replay_metrics:
             mean_metric_dict = {**mean_metric_dict, **replay_metrics}
         return mean_metric_dict
+
+
+class RLTACFSDPPolicy(
+    RLTACMethods, RLTACLossMixin, RLTACReplayMixin, EmbodiedSACFSDPPolicy
+):
+    pass
+
+
+class AsyncRLTACFSDPPolicy(
+    AsyncRLTACMethods, RLTACLossMixin, RLTACReplayMixin, AsyncEmbodiedSACFSDPPolicy
+):
+    pass

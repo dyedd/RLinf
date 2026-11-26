@@ -15,6 +15,10 @@
 from abc import ABC, abstractmethod
 from enum import Enum
 
+import torch
+
+TensorBatch = dict[str, torch.Tensor | dict[str, torch.Tensor] | list[str] | str | None]
+
 
 class ForwardType(Enum):
     DEFAULT = "default"
@@ -27,6 +31,25 @@ class ForwardType(Enum):
     IQL_CRITIC = "iql_critic"
     IQL_VALUE = "iql_value"
     NFT = "nft"
+
+
+ForwardArgument = (
+    torch.Tensor
+    | TensorBatch
+    | tuple[TensorBatch, torch.Tensor]
+    | ForwardType
+    | bool
+    | int
+    | float
+    | str
+    | None
+)
+ForwardResult = (
+    torch.Tensor
+    | dict[str, torch.Tensor | None]
+    | tuple[torch.Tensor, torch.Tensor]
+    | tuple[torch.Tensor, torch.Tensor | None, TensorBatch | torch.Tensor | None]
+)
 
 
 class BasePolicy(ABC):

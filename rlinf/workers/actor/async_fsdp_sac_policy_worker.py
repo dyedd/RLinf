@@ -19,6 +19,7 @@ import threading
 import torch
 
 from rlinf.scheduler import Worker
+from rlinf.scheduler.worker.worker import WorkerMeta
 from rlinf.utils.metric_utils import (
     append_to_dict,
     compute_split_num,
@@ -26,7 +27,7 @@ from rlinf.utils.metric_utils import (
 from rlinf.workers.actor.fsdp_sac_policy_worker import EmbodiedSACFSDPPolicy
 
 
-class AsyncEmbodiedSACFSDPPolicy(EmbodiedSACFSDPPolicy):
+class AsyncSACMethods(metaclass=WorkerMeta):
     should_stop = False
 
     async def recv_rollout_trajectories(self, input_channel):
@@ -136,3 +137,7 @@ class AsyncEmbodiedSACFSDPPolicy(EmbodiedSACFSDPPolicy):
         recv_thread = getattr(self, "_recv_rollout_thread", None)
         if recv_thread is not None and recv_thread.is_alive():
             await asyncio.to_thread(recv_thread.join, 5)
+
+
+class AsyncEmbodiedSACFSDPPolicy(AsyncSACMethods, EmbodiedSACFSDPPolicy):
+    pass

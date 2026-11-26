@@ -27,6 +27,7 @@ from rlinf.config import SupportedModel
 from rlinf.data.schema.embodied_types import Trajectory
 from rlinf.data.storage.replay import PriorityStore
 from rlinf.scheduler import Worker
+from rlinf.scheduler.worker.worker import WorkerMeta
 from rlinf.utils.distributed import all_reduce_dict, masked_normalization
 from rlinf.utils.metric_utils import (
     CRITIC_EXPLAINED_VARIANCE_KEY,
@@ -70,7 +71,7 @@ def flatten_rollout_batch_for_train(
     return ret_dict
 
 
-class AsyncPPOEmbodiedFSDPActor(EmbodiedFSDPActor):
+class AsyncPPOMethods(metaclass=WorkerMeta):
     """Embodied FSDP actor worker for async PPO / decoupled actor-critic training."""
 
     should_stop = False
@@ -240,28 +241,17 @@ class AsyncPPOEmbodiedFSDPActor(EmbodiedFSDPActor):
                     "This usually means batch splitting dropped nested dict fields."
                 )
 
-            model_kwargs = {}
-            if SupportedModel(self.cfg.actor.model.model_type) in [
-                SupportedModel.OPENVLA,
-                SupportedModel.OPENVLA_OFT,
-            ]:
-                model_kwargs["temperature"] = (
-                    self.cfg.rollout.sampling_params.temperature_train
-                )
-                model_kwargs["top_k"] = self.cfg.rollout.sampling_params.top_k
-            elif SupportedModel(self.cfg.actor.model.model_type) in [
-                SupportedModel.GR00T,
-                SupportedModel.ABOT_M0,
-            ]:
-                model_kwargs["prev_logprobs"] = micro_batch["prev_logprobs"]
+            model_kwargs = self.get_forward_kwargs(micro_batch["prev_logprobs"])
 
-            out = self.model(
-                forward_inputs=forward_inputs,
-                compute_logprobs=True,
-                compute_entropy=False,
-                compute_values=False,
-                use_cache=False,
-                **model_kwargs,
+            out = self.forward_model(
+                {
+                    "forward_inputs": forward_inputs,
+                    "compute_logprobs": True,
+                    "compute_entropy": False,
+                    "compute_values": False,
+                    "use_cache": False,
+                    **model_kwargs,
+                }
             )
             proximal_logprobs_list.append(out["logprobs"].cpu())
 
@@ -350,120 +340,110 @@ class AsyncPPOEmbodiedFSDPActor(EmbodiedFSDPActor):
                         data,
                         f"cuda:{int(os.environ['LOCAL_RANK'])}",
                     )
-                    backward_ctx = self.before_micro_batch(
+                    with self.before_micro_batch(
                         self.model,
                         is_last_micro_batch=(mb_idx + 1) == self.gradient_accumulation,
-                    )
-
-                    advantages = data["advantages"]
-                    old_logprobs = data["prev_logprobs"]
-                    returns = data.get("returns", None)
-                    prev_values = data.get("prev_values", None)
-                    loss_mask = data.get("loss_mask", None)
-                    loss_mask_sum = data.get("loss_mask_sum", None)
-
-                    versions = data.get("versions", None)
-                    proximal_logprobs = data.get("proximal_logprobs", None)
-                    proximal_values = data.get("proximal_values", None)
-                    current_version = int(self.version) + 1
-
-                    forward_inputs = data.get("forward_inputs", None)
-                    if forward_inputs is None:
-                        raise ValueError(
-                            "Missing forward_inputs in run_training. "
-                            "This usually means batch splitting dropped nested dict fields."
-                        )
-
-                    model_kwargs = {}
-                    if SupportedModel(self.cfg.actor.model.model_type) in [
-                        SupportedModel.OPENVLA,
-                        SupportedModel.OPENVLA_OFT,
-                    ]:
-                        model_kwargs["temperature"] = (
-                            self.cfg.rollout.sampling_params.temperature_train
-                        )
-                        model_kwargs["top_k"] = self.cfg.rollout.sampling_params.top_k
-                    elif SupportedModel(self.cfg.actor.model.model_type) in [
-                        SupportedModel.GR00T,
-                        SupportedModel.ABOT_M0,
-                    ]:
-                        model_kwargs["prev_logprobs"] = old_logprobs
-
-                    compute_values = self.cfg.algorithm.adv_type == "gae"
-
-                    with self.amp_context:
-                        out = self.model(
-                            forward_inputs=forward_inputs,
-                            compute_logprobs=True,
-                            compute_entropy=(self.cfg.algorithm.entropy_bonus > 0),
-                            compute_values=compute_values,
-                            use_cache=False,
-                            **model_kwargs,
-                        )
-
-                    if SupportedModel(self.cfg.actor.model.model_type) in [
-                        SupportedModel.GR00T,
-                        SupportedModel.ABOT_M0,
-                    ]:
-                        old_logprobs = out["prev_logprobs"]
-
-                    loss_kwargs = {
-                        "loss_type": self.cfg.algorithm.loss_type,
-                        "logprob_type": self.cfg.algorithm.logprob_type,
-                        "reward_type": self.cfg.algorithm.reward_type,
-                        "single_action_dim": self.cfg.actor.model.get("action_dim", 7),
-                        "logprobs": out["logprobs"],
-                        "values": out.get("values", None),
-                        "old_logprobs": old_logprobs,
-                        "advantages": advantages,
-                        "returns": returns,
-                        "prev_values": proximal_values
-                        if proximal_values is not None
-                        else prev_values,
-                        "proximal_logprobs": proximal_logprobs,
-                        "versions": versions,
-                        "current_version": current_version,
-                        "behave_weight_threshold": self.cfg.algorithm.get(
-                            "behave_weight_threshold", None
-                        ),
-                        "clip_ratio_c": self.cfg.algorithm.get("clip_ratio_c", 3.0),
-                        "clip_ratio_high": self.cfg.algorithm.clip_ratio_high,
-                        "clip_ratio_low": self.cfg.algorithm.clip_ratio_low,
-                        "value_clip": self.cfg.algorithm.get("value_clip", None),
-                        "huber_delta": self.cfg.algorithm.get("huber_delta", None),
-                        "loss_mask": loss_mask,
-                        "loss_mask_sum": loss_mask_sum,
-                        "max_episode_steps": self.cfg.env.train.max_episode_steps,
-                        "task_type": self.cfg.runner.task_type,
-                        "critic_warmup": self.optimizer_steps
-                        < self.critic_warmup_steps,
-                    }
-
-                    loss, metrics_data = policy_loss(**loss_kwargs)
-
-                    entropy_loss = torch.tensor(0.0, device=torch.cuda.current_device())
-                    if (
-                        self.cfg.algorithm.entropy_bonus > 0
-                        and not loss_kwargs["critic_warmup"]
                     ):
-                        entropy_loss = compute_entropy_loss(
-                            out["entropy"],
-                            entropy_type=self.cfg.algorithm.entropy_type,
-                            loss_mask=loss_mask,
-                            action_dim=self.cfg.actor.model.get("action_dim", 7),
-                            batch_size=out["logprobs"].shape[0],
+                        advantages = data["advantages"]
+                        old_logprobs = data["prev_logprobs"]
+                        returns = data.get("returns", None)
+                        prev_values = data.get("prev_values", None)
+                        loss_mask = data.get("loss_mask", None)
+                        loss_mask_sum = data.get("loss_mask_sum", None)
+
+                        versions = data.get("versions", None)
+                        proximal_logprobs = data.get("proximal_logprobs", None)
+                        proximal_values = data.get("proximal_values", None)
+                        current_version = int(self.version) + 1
+
+                        forward_inputs = data.get("forward_inputs", None)
+                        if forward_inputs is None:
+                            raise ValueError(
+                                "Missing forward_inputs in run_training. "
+                                "This usually means batch splitting dropped nested dict fields."
+                            )
+
+                        model_kwargs = self.get_forward_kwargs(old_logprobs)
+
+                        compute_values = self.cfg.algorithm.adv_type == "gae"
+
+                        with self.forward_context():
+                            out = self.forward_model(
+                                {
+                                    "forward_inputs": forward_inputs,
+                                    "compute_logprobs": True,
+                                    "compute_entropy": self.cfg.algorithm.entropy_bonus
+                                    > 0,
+                                    "compute_values": compute_values,
+                                    "use_cache": False,
+                                    **model_kwargs,
+                                }
+                            )
+
+                        old_logprobs = self.select_previous_logprobs(out, old_logprobs)
+
+                        loss_kwargs = {
+                            "loss_type": self.cfg.algorithm.loss_type,
+                            "logprob_type": self.cfg.algorithm.logprob_type,
+                            "reward_type": self.cfg.algorithm.reward_type,
+                            "single_action_dim": self.cfg.actor.model.get(
+                                "action_dim", 7
+                            ),
+                            "logprobs": out["logprobs"],
+                            "values": out.get("values", None),
+                            "old_logprobs": old_logprobs,
+                            "advantages": advantages,
+                            "returns": returns,
+                            "prev_values": proximal_values
+                            if proximal_values is not None
+                            else prev_values,
+                            "proximal_logprobs": proximal_logprobs,
+                            "versions": versions,
+                            "current_version": current_version,
+                            "behave_weight_threshold": self.cfg.algorithm.get(
+                                "behave_weight_threshold", None
+                            ),
+                            "clip_ratio_c": self.cfg.algorithm.get("clip_ratio_c", 3.0),
+                            "clip_ratio_high": self.cfg.algorithm.clip_ratio_high,
+                            "clip_ratio_low": self.cfg.algorithm.clip_ratio_low,
+                            "value_clip": self.cfg.algorithm.get("value_clip", None),
+                            "huber_delta": self.cfg.algorithm.get("huber_delta", None),
+                            "loss_mask": loss_mask,
+                            "loss_mask_sum": loss_mask_sum,
+                            "max_episode_steps": self.cfg.env.train.max_episode_steps,
+                            "task_type": self.cfg.runner.task_type,
+                            "critic_warmup": self.optimizer_steps
+                            < self.critic_warmup_steps,
+                        }
+
+                        loss, metrics_data = policy_loss(**loss_kwargs)
+
+                        entropy_loss = torch.tensor(
+                            0.0, device=torch.cuda.current_device()
                         )
-                        loss = loss - self.cfg.algorithm.entropy_bonus * entropy_loss
+                        if (
+                            self.cfg.algorithm.entropy_bonus > 0
+                            and not loss_kwargs["critic_warmup"]
+                        ):
+                            entropy_loss = compute_entropy_loss(
+                                out["entropy"],
+                                entropy_type=self.cfg.algorithm.entropy_type,
+                                loss_mask=loss_mask,
+                                action_dim=self.cfg.actor.model.get("action_dim", 7),
+                                batch_size=out["logprobs"].shape[0],
+                            )
+                            loss = (
+                                loss - self.cfg.algorithm.entropy_bonus * entropy_loss
+                            )
 
-                    loss = loss / self.gradient_accumulation
-                    with backward_ctx:
-                        self.grad_scaler.scale(loss).backward()
+                        loss = loss / self.gradient_accumulation
+                        self.backward(loss)
 
-                    metrics_data["actor/entropy_loss"] = float(
-                        entropy_loss.detach().item()
-                    )
-                    metrics_data["actor/total_loss"] = float(loss.detach().item())
-                    append_to_dict(metrics, metrics_data)
+                        metrics_data["actor/entropy_loss"] = float(
+                            entropy_loss.detach().item()
+                        )
+                        metrics_data["actor/total_loss"] = float(loss.detach().item())
+                        append_to_dict(metrics, metrics_data)
 
                 torch.cuda.empty_cache()
 
@@ -476,7 +456,7 @@ class AsyncPPOEmbodiedFSDPActor(EmbodiedFSDPActor):
                     extra_metrics["critic/lr"] = lr_list[1]
                 append_to_dict(metrics, extra_metrics)
 
-        self.lr_scheduler.step()
+        self.step_scheduler()
         self.optimizer.zero_grad()
         clear_memory()
 
@@ -495,3 +475,40 @@ class AsyncPPOEmbodiedFSDPActor(EmbodiedFSDPActor):
                 compute_critic_explained_variance_from_stats(reduced_stats).item()
             )
         return mean_metric_dict
+
+
+class AsyncPPOEmbodiedFSDPActor(AsyncPPOMethods, EmbodiedFSDPActor):
+    def get_forward_kwargs(
+        self, prev_logprobs: torch.Tensor | None = None, *, recompute: bool = False
+    ) -> dict[str, torch.Tensor | float | int | None]:
+        """Return native async PPO replay or recomputation options."""
+        if recompute:
+            return EmbodiedFSDPActor.get_forward_kwargs(self, recompute=True)
+        model_kwargs = {}
+        if SupportedModel(self.cfg.actor.model.model_type) in [
+            SupportedModel.OPENVLA,
+            SupportedModel.OPENVLA_OFT,
+        ]:
+            model_kwargs["temperature"] = (
+                self.cfg.rollout.sampling_params.temperature_train
+            )
+            model_kwargs["top_k"] = self.cfg.rollout.sampling_params.top_k
+        elif SupportedModel(self.cfg.actor.model.model_type) in [
+            SupportedModel.GR00T,
+            SupportedModel.ABOT_M0,
+        ]:
+            model_kwargs["prev_logprobs"] = prev_logprobs
+
+        return model_kwargs
+
+    def select_previous_logprobs(
+        self, output: dict[str, torch.Tensor], old_logprobs: torch.Tensor
+    ) -> torch.Tensor:
+        """Select the native async PPO old density."""
+        if SupportedModel(self.cfg.actor.model.model_type) in [
+            SupportedModel.GR00T,
+            SupportedModel.ABOT_M0,
+        ]:
+            return output["prev_logprobs"]
+
+        return old_logprobs
