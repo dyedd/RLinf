@@ -22,7 +22,6 @@ from rlinf.scheduler import Worker
 from rlinf.scheduler.worker.worker import WorkerMeta
 from rlinf.utils.metric_utils import (
     append_to_dict,
-    compute_split_num,
 )
 from rlinf.workers.actor.fsdp_sac_policy_worker import EmbodiedSACFSDPPolicy
 
@@ -45,9 +44,7 @@ class AsyncSACMethods(metaclass=WorkerMeta):
             self._recv_rollout_thread.start()
 
     def _recv_rollout_thread_main(self, input_channel):
-        send_num = self._component_placement.get_world_size("env") * self.stage_num
-        recv_num = self._component_placement.get_world_size("actor")
-        split_num = compute_split_num(send_num, recv_num)
+        split_num = self._rollout_geometry.shards_per_actor()
         while not self.should_stop:
             for _ in range(split_num):
                 trajectory = input_channel.get()

@@ -20,7 +20,6 @@ from omegaconf.omegaconf import OmegaConf
 
 from rlinf.config import validate_cfg
 from rlinf.scheduler import Cluster
-from rlinf.scheduler.cluster import load_user_extension_module
 from rlinf.utils.placement import HybridComponentPlacement
 from rlinf.workers.actor.backend import get_embodied_backend
 from rlinf.workers.env.async_env_worker import AsyncEnvWorker
@@ -36,7 +35,6 @@ mp.set_start_method("spawn", force=True)
     version_base="1.1", config_path="config", config_name="maniskill_sac_mlp_async"
 )
 def main(cfg) -> None:
-    load_user_extension_module()
     cfg = validate_cfg(cfg, is_async=True)
     print(json.dumps(OmegaConf.to_container(cfg, resolve=True), indent=2))
 
@@ -73,6 +71,14 @@ def main(cfg) -> None:
 
         runner_cls = AsyncEmbodiedRunner
         actor_worker_cls = AsyncRLTACFSDPPolicy
+    elif cfg.algorithm.loss_type == "prefix_off_policy":
+        from rlinf.runners.async_embodied_runner import AsyncEmbodiedRunner
+        from rlinf.workers.actor.fsdp_prefix_off_policy_worker import (
+            AsyncPrefixOffPolicyFSDPPolicy,
+        )
+
+        runner_cls = AsyncEmbodiedRunner
+        actor_worker_cls = AsyncPrefixOffPolicyFSDPPolicy
     elif cfg.algorithm.loss_type == "embodied_dagger":
         from rlinf.runners.async_embodied_runner import AsyncEmbodiedRunner
         from rlinf.workers.actor.async_fsdp_dagger_policy_worker import (

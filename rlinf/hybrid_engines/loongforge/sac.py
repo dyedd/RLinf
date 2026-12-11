@@ -24,14 +24,14 @@ from pathlib import Path
 from typing import Literal
 
 import torch
-from loongforge.embodied.engine.engine import (
+from loongforge.engines.torch.engine import (
     CheckpointValue,
     ModelArgument,
     ModelResult,
     OptimizerParamGroup,
 )
-from loongforge.embodied.model.rl_interface import RLRequest
-from loongforge.embodied.train.training_args import TrainingArgs
+from loongforge.models.embodied.rl_interface import RLRequest
+from loongforge.training.torch_args import TrainingArgs
 from omegaconf import DictConfig
 from torch import nn
 from torch.optim import Optimizer
@@ -162,6 +162,7 @@ class LoongForgeSACLifecycle(metaclass=WorkerMeta):
             dtype=torch.float32
             if self.torch_dtype == torch.float16
             else self.torch_dtype,
+            num_temperatures=len(self._rollout_geometry.layout.specs),
         )
         self.alpha_optimizer = None
         self.alpha_lr_scheduler = None

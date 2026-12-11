@@ -25,8 +25,9 @@ from typing import TYPE_CHECKING, Literal, TypeAlias
 
 import numpy as np
 import torch
-from loongforge.embodied.model.registry import build_rl_model
-from loongforge.embodied.model.rl_interface import (
+from loongforge.engines.torch.lora import inject_lora_adapter, load_adapter_into_model
+from loongforge.models.embodied.registry import build_rl_model
+from loongforge.models.embodied.rl_interface import (
     EnvironmentObservation,
     FP8Targets,
     LeRobotSupervisedBatch,
@@ -44,7 +45,6 @@ from loongforge.embodied.model.rl_interface import (
     SupervisedResult,
     TensorBatch,
 )
-from loongforge.embodied.train.lora import inject_lora_adapter, load_adapter_into_model
 from omegaconf import DictConfig, OmegaConf
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 from torch import nn

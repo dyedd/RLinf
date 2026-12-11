@@ -67,6 +67,12 @@ class FSDPVlaSftWorker(FSDPSftWorker):
             )
 
             return build_cosmos3_sft_dataloader(self.cfg, data_paths, eval_dataset)
+        elif model_type == SupportedModel.OPENWAM:
+            from rlinf.data.datasets.openwam import build_openwam_sft_dataloader
+
+            return build_openwam_sft_dataloader(
+                self.cfg, self._world_size, self._rank, data_paths, eval_dataset
+            )
         elif model_type == SupportedModel.EVO1:
             from rlinf.models.embodiment.evo1.sft_builder import (
                 build_evo1_sft_dataloader,
@@ -79,6 +85,14 @@ class FSDPVlaSftWorker(FSDPSftWorker):
             from rlinf.data.datasets.fastwam import build_fastwam_sft_dataloader
 
             return build_fastwam_sft_dataloader(
+                self.cfg, self._world_size, self._rank, data_paths, eval_dataset
+            )
+        elif model_type == SupportedModel.CNN_POLICY:
+            from rlinf.data.datasets.image_action_chunks import (
+                build_cnn_sft_dataloader,
+            )
+
+            return build_cnn_sft_dataloader(
                 self.cfg, self._world_size, self._rank, data_paths, eval_dataset
             )
         else:

@@ -26,17 +26,17 @@ from typing import TypedDict
 
 import pytest
 import torch
-from loongforge.embodied.model.gr00t_n1_6.model_configuration_gr00t_n1_6 import (
+from loongforge.models.embodied.gr00t_n1_6.model_configuration_gr00t_n1_6 import (
     GrootN1d6ModelConfig,
 )
-from loongforge.embodied.model.gr00t_n1_6.modeling_gr00t_n1_6 import GrootN1d6Policy
-from loongforge.embodied.model.gr00t_n1_7.model_configuration_gr00t_n1_7 import (
+from loongforge.models.embodied.gr00t_n1_6.modeling_gr00t_n1_6 import GrootN1d6Policy
+from loongforge.models.embodied.gr00t_n1_7.model_configuration_gr00t_n1_7 import (
     GrootN1d7Config,
 )
-from loongforge.embodied.model.gr00t_n1_7.modeling_gr00t_n1_7 import GrootN1d7Policy
-from loongforge.embodied.model.gr00t_rl_config import Gr00tProcessingConfig
-from loongforge.embodied.model.registry import register_model
-from loongforge.embodied.model.rl_interface import (
+from loongforge.models.embodied.gr00t_n1_7.modeling_gr00t_n1_7 import GrootN1d7Policy
+from loongforge.models.embodied.gr00t_rl_config import Gr00tProcessingConfig
+from loongforge.models.embodied.registry import register_model
+from loongforge.models.embodied.rl_interface import (
     EnvironmentObservation,
     NFTRequest,
     ObservationBatch,
@@ -200,7 +200,7 @@ def checkpoint_policy(
     real_observation: bool = False,
 ) -> tuple[GrootN1d6Policy | GrootN1d7Policy, TensorBatch]:
     module = importlib.import_module(
-        f"loongforge.embodied.model.gr00t_n1_{version}.modeling_gr00t_n1_{version}"
+        f"loongforge.models.embodied.gr00t_n1_{version}.modeling_gr00t_n1_{version}"
     )
     if version == "6":
         monkeypatch.setattr(module, "get_backbone_cls", lambda config: TinyBackbone)

@@ -14,6 +14,7 @@
 
 import numpy as np
 import torch
+from scipy.spatial.transform import Rotation as R
 
 from rlinf.config import SupportedModel
 from rlinf.envs import SupportedEnvType
@@ -77,6 +78,8 @@ def prepare_actions_for_libero(
     model_type,
 ) -> np.ndarray:
     chunk_actions = raw_chunk_actions
+    if SupportedModel(model_type) == SupportedModel.OPENWAM:
+        return _openwam_eef10_to_libero7(chunk_actions)
     if SupportedModel(model_type) in [
         SupportedModel.OPENVLA,
         SupportedModel.OPENVLA_OFT,
@@ -87,6 +90,36 @@ def prepare_actions_for_libero(
         chunk_actions[..., -1] = 2 * chunk_actions[..., -1] - 1
         chunk_actions[..., -1] = np.sign(chunk_actions[..., -1]) * -1.0
     return chunk_actions
+
+
+def _openwam_eef10_to_libero7(raw_chunk_actions: np.ndarray) -> np.ndarray:
+    """Convert native OpenWAM EEF10 deltas to LIBERO's 7-D OSC action."""
+    from scipy.spatial.transform import Rotation
+
+    from rlinf.utils.rot6d import rot6d_to_quat_xyzw_safe
+
+    raw = np.asarray(raw_chunk_actions, dtype=np.float32)
+    if raw.shape[-1] != 10:
+        raise ValueError(
+            f"OpenWAM LIBERO rollout expects 10-D EEF actions, got {raw.shape}"
+        )
+    if not np.all(np.isfinite(raw)):
+        raise ValueError(
+            "OpenWAM EEF action contains non-finite values; refusing to send "
+            "NaN or Inf into the LIBERO controller."
+        )
+    # LIBERO uses rotation deltas: a degenerate prediction keeps orientation.
+    rotations = raw[..., 3:9].reshape(-1, 6)
+    identity = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32)
+    quaternions = np.stack(
+        [rot6d_to_quat_xyzw_safe(rotation, identity) for rotation in rotations]
+    )
+    rotvec = Rotation.from_quat(quaternions).as_rotvec().astype(np.float32)
+    output = np.concatenate(
+        [raw[..., :3], rotvec.reshape(raw.shape[:-1] + (3,)), -raw[..., 9:10]],
+        axis=-1,
+    )
+    return np.clip(output, -1.0, 1.0).astype(np.float32)
 
 
 def prepare_actions_for_isaaclab(
@@ -326,6 +359,27 @@ def prepare_actions_for_roboverse(
     return chunk_actions
 
 
+def prepare_actions_for_dexjoco(
+    raw_chunk_actions,
+) -> np.ndarray:
+    # the policy outputs [pos3, rotvec3, hand16] per arm, right arm first
+    # DexJoCo takes all arm poses [pos3, quat_wxyz] first, then all hands
+    action_dim = raw_chunk_actions.shape[-1]
+    if action_dim not in (22, 44):
+        raise ValueError(f"DexJoCo expects 22-dim or 44-dim actions, got {action_dim}.")
+    num_arms = action_dim // 22
+    poses = []
+    hands = []
+    for arm_actions in np.split(raw_chunk_actions, num_arms, axis=-1):
+        rotvec = arm_actions[..., 3:6].reshape(-1, 3)
+        quat = R.from_rotvec(rotvec).as_quat(scalar_first=True)
+        quat = quat.reshape(*arm_actions.shape[:-1], 4)
+        poses.append(np.concatenate([arm_actions[..., :3], quat], axis=-1))
+        hands.append(arm_actions[..., 6:])
+    chunk_actions = np.concatenate(poses + hands, axis=-1)
+    return chunk_actions
+
+
 def prepare_actions_for_simple(raw_chunk_actions) -> np.ndarray:
     """Validate the fixed SIMPLE high-level action chunk without changing it."""
     from rlinf.envs.sim.simple.utils import SIMPLE_ACTION_CHUNK_SHAPE
@@ -443,6 +497,10 @@ def prepare_actions(
             action_dim=action_dim,
             model_type=model_type,
         )
+    elif env_type == SupportedEnvType.MUJOCO_WARP:
+        # Continuous locomotion actions; the env clamps them to the actuator
+        # control range.
+        chunk_actions = raw_chunk_actions
     elif env_type == SupportedEnvType.ROBOVERSE:
         chunk_actions = prepare_actions_for_roboverse(
             raw_chunk_actions=raw_chunk_actions,
@@ -460,6 +518,14 @@ def prepare_actions(
             raw_chunk_actions=raw_chunk_actions,
             model_type=model_type,
         )
+    elif env_type == SupportedEnvType.DEXJOCO:
+        chunk_actions = prepare_actions_for_dexjoco(
+            raw_chunk_actions=raw_chunk_actions,
+        )
+    elif env_type == SupportedEnvType.ROBOLAB:
+        chunk_actions = np.asarray(raw_chunk_actions, dtype=np.float32).copy()
+        if _is_openpi_family(model_type):
+            chunk_actions[..., -1] = (chunk_actions[..., -1] > 0.5).astype(np.float32)
     elif env_type == SupportedEnvType.SIMPLE:
         chunk_actions = prepare_actions_for_simple(raw_chunk_actions)
     else:

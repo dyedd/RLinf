@@ -40,7 +40,6 @@ from rlinf.utils import drq
 from rlinf.utils.distributed import all_reduce_dict
 from rlinf.utils.metric_utils import (
     append_to_dict,
-    compute_split_num,
 )
 from rlinf.utils.nested_dict_process import (
     put_tensor_device,
@@ -94,15 +93,18 @@ class SACMethods(metaclass=WorkerMeta):
             )
         else:
             auto_save_path = os.path.join(auto_save_path, f"rank_{self._rank}")
-        self.replay_buffer = TrajectoryReplayBuffer(
-            seed=seed,
-            enable_cache=self.cfg.algorithm.replay_buffer.enable_cache,
-            cache_size=self.cfg.algorithm.replay_buffer.cache_size,
-            sample_window_size=self.cfg.algorithm.replay_buffer.sample_window_size,
-            auto_save=self.cfg.algorithm.replay_buffer.get("auto_save", False),
-            auto_save_path=auto_save_path,
-            trajectory_format=self.cfg.algorithm.replay_buffer.get(
-                "trajectory_format", "pt"
+        self.replay_buffer = self._build_env_replay_buffer(
+            auto_save_path,
+            lambda path: TrajectoryReplayBuffer(
+                seed=seed,
+                enable_cache=self.cfg.algorithm.replay_buffer.enable_cache,
+                cache_size=self.cfg.algorithm.replay_buffer.cache_size,
+                sample_window_size=self.cfg.algorithm.replay_buffer.sample_window_size,
+                auto_save=self.cfg.algorithm.replay_buffer.get("auto_save", False),
+                auto_save_path=path,
+                trajectory_format=self.cfg.algorithm.replay_buffer.get(
+                    "trajectory_format", "pt"
+                ),
             ),
         )
 
@@ -235,9 +237,7 @@ class SACMethods(metaclass=WorkerMeta):
         """
         clear_memory(sync=False)
 
-        send_num = self._component_placement.get_world_size("env") * self.stage_num
-        recv_num = self._component_placement.get_world_size("actor")
-        split_num = compute_split_num(send_num, recv_num)
+        split_num = self._rollout_geometry.shards_per_actor()
 
         recv_list = []
 
@@ -264,15 +264,18 @@ class SACMethods(metaclass=WorkerMeta):
         bootstrap_type = self.cfg.algorithm.get("bootstrap_type", "standard")
         agg_q = self.cfg.algorithm.get("agg_q", "min")
         use_dsrl = _openpi_is_dsrl(self.cfg)
+        gamma = self._env_values("gamma", batch.get("env_index"), torch.float32)
         if use_dsrl:
             num_action_chunks = self.cfg.actor.model.get("num_action_chunks", 1)
-            discount = self.cfg.algorithm.gamma**num_action_chunks
+            discount = gamma**num_action_chunks
             rewards_for_bootstrap = batch["rewards"][:, 0:1].to(self.torch_dtype)
         else:
-            discount = self.cfg.algorithm.gamma
+            discount = gamma
             rewards_for_bootstrap = (
                 batch["rewards"].sum(dim=-1, keepdim=True).to(self.torch_dtype)
             )
+        if isinstance(discount, torch.Tensor):
+            discount = discount.to(self.torch_dtype)
         terminations = batch["terminations"].to(self.torch_dtype)
 
         curr_obs = batch["curr_obs"]
@@ -329,7 +332,11 @@ class SACMethods(metaclass=WorkerMeta):
 
                 if self.cfg.algorithm.get("backup_entropy", True):
                     qf_next_target = (
-                        qf_next_target - self.entropy_temp.alpha * next_state_log_pi
+                        qf_next_target
+                        - self.entropy_temp.sample_alpha(
+                            batch.get("env_index")
+                        ).detach()
+                        * next_state_log_pi
                     )
                     qf_next_target = qf_next_target.to(dtype=self.torch_dtype)
                 if bootstrap_type == "always":
@@ -373,7 +380,11 @@ class SACMethods(metaclass=WorkerMeta):
             elif agg_q == "mean":
                 qf_next = torch.mean(all_qf_next, dim=1, keepdim=True)
             if self.cfg.algorithm.get("backup_entropy", True):
-                qf_next = qf_next - self.entropy_temp.alpha * next_state_log_pi
+                qf_next = (
+                    qf_next
+                    - self.entropy_temp.sample_alpha(batch.get("env_index")).detach()
+                    * next_state_log_pi
+                )
                 qf_next = qf_next.to(dtype=self.torch_dtype)
 
             if bootstrap_type == "always":
@@ -447,7 +458,8 @@ class SACMethods(metaclass=WorkerMeta):
         elif agg_q == "mean":
             qf_pi = torch.mean(all_qf_pi, dim=1, keepdim=True)
         metrics["q_pi"] = qf_pi.mean().item()
-        actor_loss = ((self.entropy_temp.alpha * log_pi) - qf_pi).mean()
+        alpha = self.entropy_temp.sample_alpha(batch.get("env_index")).detach()
+        actor_loss = ((alpha * log_pi) - qf_pi).mean()
 
         entropy = -log_pi.mean()
         return actor_loss, entropy, metrics
@@ -470,8 +482,9 @@ class SACMethods(metaclass=WorkerMeta):
                 log_pi = log_pi.unsqueeze(-1)
             log_pi = log_pi.sum(dim=-1, keepdim=True)
 
-        alpha = self.entropy_temp.compute_alpha()
-        alpha_loss = -alpha * (log_pi.mean() + self.target_entropy)
+        # Each env's temperature tunes toward the target entropy on its own samples.
+        alpha = self.entropy_temp.sample_alpha(batch.get("env_index"))
+        alpha_loss = -(alpha * (log_pi + self.target_entropy)).mean()
         return alpha_loss
 
     @Worker.timer("update_one_epoch")
@@ -521,8 +534,10 @@ class SACMethods(metaclass=WorkerMeta):
             **all_critic_metrics,
         }
 
-        if self.update_step % self.critic_actor_ratio == 0 and train_actor:
+        update_actor, update_targets = self._get_update_flags(train_actor=train_actor)
+        if update_actor:
             self.optimizer.zero_grad()
+            self.before_actor_update()
             gbs_actor_loss = []
             gbs_entropy = []
             all_actor_metrics = {}
@@ -566,6 +581,14 @@ class SACMethods(metaclass=WorkerMeta):
                     "sac/actor_loss": np.mean(gbs_actor_loss),
                     "sac/alpha_loss": np.mean(gbs_alpha_loss),
                     "sac/alpha": self.entropy_temp.alpha,
+                    **{
+                        key: value
+                        for spec, alpha in zip(
+                            self._rollout_geometry.layout.specs,
+                            self.entropy_temp.temperatures().tolist(),
+                        )
+                        for key, value in spec.scoped({"sac/alpha": alpha}).items()
+                    },
                     "actor/lr": self.optimizer.param_groups[0]["lr"],
                     "actor/grad_norm": actor_grad_norm,
                     "actor/entropy": np.mean(gbs_entropy),
@@ -574,13 +597,24 @@ class SACMethods(metaclass=WorkerMeta):
                 }
             )
         # Soft update target network
-        if (
-            self.target_model_initialized
-            and self.update_step % self.cfg.algorithm.get("target_update_freq", 1) == 0
-        ):
+        if self.target_model_initialized and update_targets:
             self.soft_update_target_model()
 
         return metrics_data
+
+    def _get_update_flags(self, *, train_actor: bool) -> tuple[bool, bool]:
+        """Return whether this critic step also updates the actor and targets."""
+        return (
+            train_actor and self.update_step % self.critic_actor_ratio == 0,
+            self.update_step % self.cfg.algorithm.get("target_update_freq", 1) == 0,
+        )
+
+    def clip_optimizer_grad_norm(self, optimizer, max_norm):
+        """Clip training gradients using the wrapped model's distributed norm."""
+        return self.model.clip_grad_norm_(max_norm=max_norm)
+
+    def before_actor_update(self) -> None:
+        """Prepare optimizer-owned state before actor gradient accumulation."""
 
     def process_train_metrics(self, metrics):
         replay_buffer_stats = self.replay_buffer.get_stats()
@@ -698,14 +732,14 @@ class EmbodiedSACFSDPPolicy(SACMethods, EmbodiedFSDPActor):
     ) -> torch.Tensor:
         """Clip and step one native SAC optimizer and its scheduler."""
         if component == "critic":
-            gradient_norm = self.model.clip_grad_norm_(
-                max_norm=self.cfg.actor.critic_optim.clip_grad
+            gradient_norm = self.clip_optimizer_grad_norm(
+                self.qf_optimizer, self.cfg.actor.critic_optim.clip_grad
             )
             optimizer = self.qf_optimizer
             scheduler = self.qf_lr_scheduler
         elif component == "actor":
-            gradient_norm = self.model.clip_grad_norm_(
-                max_norm=self.cfg.actor.optim.clip_grad
+            gradient_norm = self.clip_optimizer_grad_norm(
+                self.optimizer, self.cfg.actor.optim.clip_grad
             )
             optimizer = self.optimizer
             scheduler = self.lr_scheduler
@@ -783,6 +817,7 @@ class EmbodiedSACFSDPPolicy(SACMethods, EmbodiedFSDPActor):
             alpha_type=alpha_type,
             device=self.device,
             dtype=self.torch_dtype,
+            num_temperatures=len(self._rollout_geometry.layout.specs),
         )
         if alpha_type != "fixed_alpha":
             self.target_entropy = self.cfg.algorithm.entropy_tuning.get(

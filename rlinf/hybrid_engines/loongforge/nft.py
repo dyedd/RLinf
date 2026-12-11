@@ -23,7 +23,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 
 import torch
-from loongforge.embodied.engine.engine import CheckpointValue
+from loongforge.engines.torch.engine import CheckpointValue
 from omegaconf import DictConfig
 from torch import nn
 

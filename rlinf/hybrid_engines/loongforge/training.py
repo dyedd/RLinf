@@ -27,13 +27,13 @@ from dataclasses import replace
 from pathlib import Path
 
 import torch
-from loongforge.embodied.engine.engine import (
+from loongforge.engines.torch.engine import (
     CheckpointValue,
     ModelArgument,
     ModelResult,
     TorchEngine,
 )
-from loongforge.embodied.model.rl_interface import RLRequest
+from loongforge.models.embodied.rl_interface import RLRequest
 from omegaconf import DictConfig
 from torch import nn
 from torch.optim import Optimizer
@@ -237,6 +237,14 @@ class LoongForgeActorRuntime(metaclass=WorkerMeta):
                 self.engine.scheduler = self.engine.build_scheduler(self.optimizer)
                 self.critic_warmup_steps = 0
         return gradient_norm, learning_rates
+
+    def build_optimizer_step_metrics(
+        self, grad_norm: float, lr_list: list[float]
+    ) -> dict[str, float]:
+        metrics = {"actor/grad_norm": grad_norm, "actor/lr": lr_list[0]}
+        if len(lr_list) > 1:
+            metrics["critic/lr"] = lr_list[1]
+        return metrics
 
     def step_scheduler(self) -> None:
         self.engine.scheduler_step()

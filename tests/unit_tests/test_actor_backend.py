@@ -34,7 +34,9 @@ from torch.nn.parallel import DistributedDataParallel
 
 import rlinf.config as config_module
 import rlinf.workers.actor.backend as backend_module
+from rlinf.data.schema.embodied_trajectory import RolloutGeometry
 from rlinf.data.storage.replay.buffer import TrajectoryReplayBuffer
+from rlinf.envs.layout import EnvLayout
 from rlinf.models import get_model, register_model
 from rlinf.models.embodiment.base_policy import (
     BasePolicy,
@@ -222,6 +224,9 @@ def backend_config(backend: str) -> DictConfig:
                 "train": {
                     "env_type": "libero",
                     "total_num_envs": 4,
+                    "auto_reset": True,
+                    "ignore_terminations": False,
+                    "rollout_epoch": 1,
                     "group_size": 1,
                     "max_steps_per_rollout_epoch": 4,
                     "max_episode_steps": 4,
@@ -474,14 +479,19 @@ def test_native_openpi_expert_acting_and_relabel(
     """HF prediction reaches a native expert without requiring a prediction hook."""
     expert = Pi0Eval.__new__(Pi0Eval)
     nn.Module.__init__(expert)
+    expert.eval_seed = None
+    expert.eval_batch_size = None
     expert_observations: list[TensorBatch] = []
 
-    def prepare_observation(env_obs: TensorBatch) -> TensorBatch:
+    def prepare_observation(
+        env_obs: TensorBatch, *, env_name: str | None = None
+    ) -> TensorBatch:
         return env_obs
 
     def predict_expert(
         observation: TensorBatch,
         *,
+        env_name: str | None = None,
         noise: torch.Tensor | None = None,
         rng: torch.Generator | None = None,
     ) -> tuple[torch.Tensor, dict[str, TensorBatch]]:
@@ -881,9 +891,15 @@ def test_native_compile_preserves_default_mode_and_parameter_identity(
         assert compile_modes == ["default"]
 
 
-class CompileRuntime:
+class CompileRuntime(EmbodiedActorMethods):
     def __init__(self, cfg: DictConfig) -> None:
         self.cfg: DictConfig = cfg
+        self._rollout_geometry = RolloutGeometry(
+            layout=EnvLayout(cfg.env.train, 1, "env.train"),
+            stage_num=1,
+            num_action_chunks=cfg.actor.model.num_action_chunks,
+            actor_world_size=1,
+        )
         self.model_owner: nn.Module = nn.Linear(2, 2)
         self.compile_calls: int = 0
         self.target_model: nn.Module | None = None
@@ -941,7 +957,7 @@ def test_algorithm_compile_uses_the_owner_of_a_readonly_model(
     observation = torch.ones(1, 2)
     expected = original_model(observation)
     actor.init_worker()
-    assert isinstance(actor.replay_buffer, TrajectoryReplayBuffer)
+    assert isinstance(actor.replay_buffer.buffers[None], TrajectoryReplayBuffer)
     assert actor.compile_calls == int(compile_enabled)
     assert all(
         actual is original
@@ -1318,8 +1334,8 @@ def test_loongforge_actor_checkpoint_restores_host_state_and_next_update(
 ) -> None:
     """The host restores its metadata and the engine resumes the identical update."""
     pytest.importorskip("loongforge")
-    from loongforge.embodied.engine.engine import TorchEngine
-    from loongforge.embodied.train.training_args import TrainingArgs
+    from loongforge.engines.torch.engine import TorchEngine
+    from loongforge.training.torch_args import TrainingArgs
 
     from rlinf.workers.actor.loongforge_actor_worker import LoongForgeEmbodiedActor
 

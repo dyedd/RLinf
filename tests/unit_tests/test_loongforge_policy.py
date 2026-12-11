@@ -24,7 +24,7 @@ from pathlib import Path
 
 import pytest
 import torch
-from loongforge.embodied.model.rl_interface import (
+from loongforge.models.embodied.rl_interface import (
     EnvironmentObservation,
     ObservationBatch,
     RLCapabilities,

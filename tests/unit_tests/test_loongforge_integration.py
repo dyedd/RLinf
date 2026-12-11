@@ -27,8 +27,8 @@ from pathlib import Path
 
 import pytest
 import torch
-from loongforge.embodied.model.registry import register_model
-from loongforge.embodied.model.rl_interface import (
+from loongforge.models.embodied.registry import register_model
+from loongforge.models.embodied.rl_interface import (
     EnvironmentObservation,
     LeRobotSupervisedBatch,
     NFTRequest,
@@ -220,6 +220,7 @@ def cpu_hardware(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(Tracer, "trace_end", ignore_trace_event)
     monkeypatch.setattr(rlinf.scheduler.cluster.cluster, "Cluster", CPUCluster)
     monkeypatch.setattr(actor_methods, "Cluster", CPUCluster)
+    monkeypatch.setattr("rlinf.scheduler.cluster.Cluster", CPUCluster)
     monkeypatch.setattr(actor_methods, "HybridComponentPlacement", CPUPlacement)
     monkeypatch.setattr("rlinf.utils.placement.HybridComponentPlacement", CPUPlacement)
     monkeypatch.setattr("rlinf.hybrid_engines.loongforge.training.Cluster", CPUCluster)
@@ -269,7 +270,13 @@ def root_config(tmp_path: Path) -> DictConfig:
             },
             "env": {
                 "group_name": "env",
-                "train": {"env_type": "test", "max_episode_steps": 20},
+                "train": {
+                    "env_type": "test",
+                    "max_episode_steps": 20,
+                    "total_num_envs": 1,
+                    "rollout_epoch": 1,
+                    "max_steps_per_rollout_epoch": 4,
+                },
             },
             "rollout": {
                 "group_name": "rollout",

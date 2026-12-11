@@ -3,23 +3,21 @@ set -x
 
 tabs 4
 
-CONFIG=$1
-BACKEND=${2:-"egl"}
+REPO_PATH="${REPO_PATH:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}"
+export REPO_PATH
+
+CONFIG="${1%.yaml}"
+if [[ -n "${2:-}" && "${2:-}" != +* && "${2:-}" != *=* && "${2:-}" != -* && "${2:-}" != ~* ]]; then
+    BACKEND=$2
+    shift 2
+else
+    BACKEND="egl"
+    shift 1
+fi
 
 export MUJOCO_GL=${BACKEND}
 export PYOPENGL_PLATFORM=${BACKEND}
-export PYTHONPATH=${REPO_PATH}:$PYTHONPATH
+export PYTHONPATH="${REPO_PATH}${PYTHONPATH:+:${PYTHONPATH}}"
 
-# Base path to the BEHAVIOR dataset, which is the BEHAVIOR-1k repo's dataset folder
-# Only required when running the behavior experiment.
-export OMNIGIBSON_DATA_PATH=$OMNIGIBSON_DATA_PATH
-export OMNIGIBSON_DATASET_PATH=${OMNIGIBSON_DATASET_PATH:-$OMNIGIBSON_DATA_PATH/behavior-1k-assets/}
-export OMNIGIBSON_KEY_PATH=${OMNIGIBSON_KEY_PATH:-$OMNIGIBSON_DATA_PATH/omnigibson.key}
-export OMNIGIBSON_ASSET_PATH=${OMNIGIBSON_ASSET_PATH:-$OMNIGIBSON_DATA_PATH/omnigibson-robot-assets/}
-export OMNIGIBSON_HEADLESS=${OMNIGIBSON_HEADLESS:-1}
-# Base path to Isaac Sim, only required when running the behavior experiment.
-export ISAAC_PATH=${ISAAC_PATH:-/path/to/isaac-sim}
-export EXP_PATH=${EXP_PATH:-$ISAAC_PATH/apps}
-export CARB_APP_PATH=${CARB_APP_PATH:-$ISAAC_PATH/kit}
-
-python ${REPO_PATH}/examples/embodiment/train_async.py --config-path ${REPO_PATH}/tests/e2e_tests/embodied --config-name ${CONFIG}
+PYTHON_BIN="$(command -v python || command -v python3)"
+"${PYTHON_BIN}" -m rlinf.cli train --family embodied --async "${REPO_PATH}/tests/e2e_tests/embodied/${CONFIG}.yaml" "$@"

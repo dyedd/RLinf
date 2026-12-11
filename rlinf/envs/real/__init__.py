@@ -39,7 +39,9 @@ _ROBOT_PACKAGES = (
     ".gim_arm",
     ".lekiwi",
     ".piper",
+    ".r2",
     ".so101",
+    ".ur5e",
     ".xsquare",
     ".yam",
 )

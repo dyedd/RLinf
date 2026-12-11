@@ -12,9 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import pickle
 from collections import UserDict
-from contextlib import contextmanager
-from typing import Any, Callable, Optional, Sequence, Union
+from contextlib import contextmanager, nullcontext
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    ContextManager,
+    Optional,
+    Sequence,
+    Union,
+)
 
 import numpy as np
 import torch
@@ -24,6 +33,10 @@ from typing_extensions import Self
 
 from rlinf.scheduler import Tracer, Worker
 from rlinf.utils.timers import NamedTimer
+
+if TYPE_CHECKING:
+    from rlinf.data.schema.actor_batch import DynamicActorBatch
+    from rlinf.data.schema.reasoning_results import DynamicRolloutResult
 
 
 class _LazyParallelState:
@@ -51,8 +64,110 @@ class _LazyParallelState:
 parallel_state = _LazyParallelState()
 
 
+def balance_rollout_groups(
+    results: list["DynamicRolloutResult"], dp_group: ProcessGroup
+) -> list["DynamicRolloutResult"]:
+    """Redistribute complete, real-length question groups before model broadcast.
+
+    Only group costs and byte counts are gathered. Local groups stay on their
+    owner; remote groups travel once in variable-sized all-to-all byte buffers.
+
+    Args:
+        results: Complete CPU question groups received by this DP data-I/O rank.
+            Counts may differ by rank; the global count must be divisible by
+            the DP world size and provide at least one group per rank.
+        dp_group: Process group connecting the DP data-I/O ranks.
+
+    Returns:
+        The complete groups assigned to this rank, in partition order.
+    """
+    from rlinf.utils.data_iter_utils import get_seqlen_balanced_partitions
+
+    world_size = torch.distributed.get_world_size(dp_group)
+    rank = torch.distributed.get_rank(dp_group)
+    if world_size == 1:
+        return results
+    local_costs = [sum(map(len, result.input_ids)) for result in results]
+    costs = [None] * world_size
+    torch.distributed.all_gather_object(costs, local_costs, group=dp_group)
+    partitions = get_seqlen_balanced_partitions(
+        sum(costs, []), k_partitions=world_size, equal_size=True
+    )
+    start_idx = sum(len(rank_costs) for rank_costs in costs[:rank])
+    destination = {
+        idx: target for target, part in enumerate(partitions) for idx in part
+    }
+    outgoing = [[] for _ in range(world_size)]
+    owned = {}
+    for i, result in enumerate(results):
+        idx = start_idx + i
+        target = destination[idx]
+        if target == rank:
+            owned[idx] = result
+        else:
+            outgoing[target].append((idx, result))
+    payloads = [pickle.dumps(rows, protocol=5) if rows else b"" for rows in outgoing]
+    device = (
+        "cpu"
+        if torch.distributed.get_backend(dp_group) == "gloo"
+        else Worker.torch_platform.current_device()
+    )
+    send_sizes = torch.tensor(
+        [len(data) for data in payloads], dtype=torch.int64, device=device
+    )
+    recv_sizes = torch.empty_like(send_sizes)
+    torch.distributed.all_to_all_single(recv_sizes, send_sizes, group=dp_group)
+    send_counts, recv_counts = send_sizes.cpu().tolist(), recv_sizes.cpu().tolist()
+    data = bytearray(b"".join(payloads))
+    send = (
+        torch.frombuffer(data, dtype=torch.uint8).to(device)
+        if data
+        else torch.empty(0, dtype=torch.uint8, device=device)
+    )
+    recv = torch.empty(sum(recv_counts), dtype=torch.uint8, device=device)
+    torch.distributed.all_to_all_single(
+        recv, send, recv_counts, send_counts, group=dp_group
+    )
+    received = recv.cpu().numpy().tobytes()
+    offset = 0
+    for size in recv_counts:
+        if size:
+            owned.update(pickle.loads(received[offset : offset + size]))
+        offset += size
+    return [owned[idx] for idx in partitions[rank]]
+
+
+def receive_balanced_groups(
+    receive: Callable[[], "DynamicRolloutResult"],
+    count: int,
+    *,
+    is_local: bool,
+    source_rank: Optional[int],
+    dp_group: Optional[ProcessGroup],
+    balance: bool,
+    timer_ctx: Optional[Callable[[str], ContextManager]] = None,
+    timer_name: str = "group_dp_balance",
+) -> list["DynamicRolloutResult"]:
+    """Receive one step's groups on this DP rank, tag ``source_dp``, and optionally balance.
+
+    When ``is_local`` is True, distributed ``source_dp`` tagging and DP
+    balancing are skipped (``source_rank`` and ``dp_group`` are unused).
+    ``timer_ctx``, when given, wraps ``balance_rollout_groups`` under
+    ``timer_name``.
+    """
+    results = [receive() for _ in range(count)]
+    if not is_local:
+        for result in results:
+            result.extra_fields_train["source_dp"] = [source_rank] * result.num_sequence
+        if balance:
+            ctx = timer_ctx(timer_name) if timer_ctx is not None else nullcontext()
+            with ctx:
+                results = balance_rollout_groups(results, dp_group)
+    return results
+
+
 def compute_rollout_metrics_dynamic(
-    rollout_batch: dict[str, torch.Tensor],
+    rollout_batch: "DynamicActorBatch",
     max_prompt_len: int,
     response_len: int,
     data_parallel_group: Optional[ProcessGroup] = None,
@@ -76,11 +191,19 @@ def compute_rollout_metrics_dynamic(
     Returns:
         Tuple of (rollout_metrics dict, total_prompt_lengths tensor, total_decode_lengths tensor)
     """
-    device = torch.device(f"cuda:{torch.cuda.current_device()}")
+    device = Worker.torch_platform.current_device()
 
     # Extract basic tensors
-    advantages = rollout_batch["advantages"].to(device=device)
-    mask = rollout_batch["response_mask"].to(device=device)
+    advantages = (
+        torch.cat(rollout_batch["advantages"]).to(device=device)
+        if rollout_batch["advantages"]
+        else torch.empty(0, dtype=torch.float32, device=device)
+    )
+    mask = (
+        torch.cat(rollout_batch["response_mask"]).to(device=device)
+        if rollout_batch["response_mask"]
+        else torch.empty(0, dtype=torch.bool, device=device)
+    )
     prompt_lengths = rollout_batch["prompt_lengths"].clone().to(device=device)
     response_lengths = rollout_batch["response_lengths"].clone().to(device=device)
     reward_scores = rollout_batch["rewards"].clone().to(device=device)
@@ -252,10 +375,13 @@ def compute_rollout_metrics(
     sum_rewards = reward_scores.sum().detach().item()
     sum_end = is_end.sum().detach().item()
 
-    mean_rlen = total_decode_lengths.float().mean().detach().item()
-    var_rlen = total_decode_lengths.float().var().detach().item()
-    min_rlen, max_rlen = total_decode_lengths.float().aminmax()
-    min_rlen, max_rlen = min_rlen.detach().item(), max_rlen.detach().item()
+    if total_decode_lengths.numel() > 0:
+        mean_rlen = total_decode_lengths.float().mean().detach().item()
+        var_rlen = total_decode_lengths.float().var().detach().item()
+        min_rlen, max_rlen = total_decode_lengths.float().aminmax()
+        min_rlen, max_rlen = min_rlen.detach().item(), max_rlen.detach().item()
+    else:
+        mean_rlen = var_rlen = min_rlen = max_rlen = 0.0
 
     valid_adv = torch.masked_select(advantages, mask)
     n_valid_token = mask.sum().detach().item()
@@ -278,11 +404,15 @@ def compute_rollout_metrics(
         reduce_metrics.tolist()
     )
 
-    adv_max = torch.max(valid_adv).detach().item()
-    adv_min = torch.min(valid_adv).detach().item()
+    if valid_adv.numel() > 0:
+        adv_max = torch.max(valid_adv).detach().item()
+        neg_adv_min = -torch.min(valid_adv).detach().item()
+    else:
+        adv_max = float("-inf")
+        neg_adv_min = float("-inf")
     reduce_tensor = torch.as_tensor(
-        [-adv_min, adv_max],
-        device=Worker.torch_platform.current_device(),
+        [neg_adv_min, adv_max],
+        device=device,
         dtype=torch.float32,
     )
     torch.distributed.all_reduce(
@@ -290,46 +420,76 @@ def compute_rollout_metrics(
         torch.distributed.ReduceOp.MAX,
         group=data_parallel_group,
     )
-    adv_min, adv_max = reduce_tensor.tolist()
+    neg_adv_min, adv_max = reduce_tensor.tolist()
+    if n_valid_token > 0:
+        adv_min = -neg_adv_min
+    else:
+        adv_min = 0.0
+        adv_max = 0.0
 
     values_metrics = None
     if "values" in rollout_batch:
         values = rollout_batch["values"].float().to(device=device)
         values = torch.masked_select(values, mask)
-        mean_value = torch.mean(values)
-        torch.distributed.all_reduce(mean_value, op=torch.distributed.ReduceOp.AVG)
-        max_value = torch.max(values).detach().item()
-        min_value = torch.min(values).detach().item()
+        sum_values = values.to(torch.float64).sum().detach().item()
+        n_values = values.numel()
+        reduce_value_sum = torch.as_tensor(
+            [sum_values, n_values],
+            device=device,
+            dtype=torch.float64,
+        )
+        torch.distributed.all_reduce(
+            reduce_value_sum,
+            op=torch.distributed.ReduceOp.SUM,
+            group=data_parallel_group,
+        )
+        total_values_sum, total_values_count = reduce_value_sum.tolist()
+        mean_value = (
+            total_values_sum / total_values_count if total_values_count > 0 else 0.0
+        )
+        if n_values > 0:
+            max_value = torch.max(values).detach().item()
+            neg_min_value = -torch.min(values).detach().item()
+        else:
+            max_value = float("-inf")
+            neg_min_value = float("-inf")
         reduce_value_tensor = torch.as_tensor(
-            [-min_value, max_value],
-            device=torch.cuda.current_device(),
+            [neg_min_value, max_value],
+            device=device,
             dtype=torch.float32,
         )
         torch.distributed.all_reduce(
-            reduce_value_tensor, op=torch.distributed.ReduceOp.MAX
+            reduce_value_tensor,
+            op=torch.distributed.ReduceOp.MAX,
+            group=data_parallel_group,
         )
-        min_value, max_value = reduce_value_tensor.tolist()
+        neg_min_value, max_value = reduce_value_tensor.tolist()
+        if total_values_count > 0:
+            min_value = -neg_min_value
+        else:
+            min_value = 0.0
+            max_value = 0.0
 
         values_metrics = {
-            "values_mean": mean_value.item(),
+            "values_mean": mean_value,
             "values_max": max_value,
-            "values_min": -min_value,
+            "values_min": min_value,
         }
 
     rollout_metrics = {
         "total_num_sequence": num_seq,
-        "prompt_length": sum_plen / num_seq,
-        "response_length": sum_rlen / num_seq,
+        "prompt_length": sum_plen / num_seq if num_seq > 0 else 0.0,
+        "response_length": sum_rlen / num_seq if num_seq > 0 else 0.0,
         "average_response_length": mean_rlen,
         "variance_of_response_length": var_rlen,
         "max_of_response_length": max_rlen,
         "min_of_response_length": min_rlen,
-        "total_length": (sum_plen + sum_rlen) / num_seq,
-        "reward_scores": sum_rewards / num_seq,
-        "fraction_of_samples_properly_ended": sum_end / num_seq,
-        "advantages_mean": sum_adv / n_valid_token,
+        "total_length": (sum_plen + sum_rlen) / num_seq if num_seq > 0 else 0.0,
+        "reward_scores": sum_rewards / num_seq if num_seq > 0 else 0.0,
+        "fraction_of_samples_properly_ended": sum_end / num_seq if num_seq > 0 else 0.0,
+        "advantages_mean": sum_adv / n_valid_token if n_valid_token > 0 else 0.0,
         "advantages_max": adv_max,
-        "advantages_min": -adv_min,
+        "advantages_min": adv_min,
     }
     if values_metrics is not None:
         rollout_metrics.update(values_metrics)
@@ -600,92 +760,6 @@ class RolloutDataBalance(UserDict):
 
         return cls(final_rank_data, ordered_keys_hint=final_ordered_keys)
 
-    @classmethod
-    def from_rollout_batches_dynamic(
-        cls: Self,
-        rollout_batches: dict[str, torch.Tensor],
-        dp_world_size: int,
-        dp_rank: int,
-        dp_group: Optional[ProcessGroup],
-        rollout_batch_pad: dict[str, torch.Tensor],
-        split_fix_chunk: int,
-        partitioning_tool: Callable,
-    ) -> Self:
-        # 0. Check data
-        assert rollout_batches.keys() == rollout_batch_pad.keys(), (
-            f"rollout_batches and rollout_batch_pad must have the same keys, but these are [{sorted(rollout_batches.keys())}] and [{sorted(rollout_batch_pad.keys())}]"
-        )
-        assert (
-            "input_ids" in rollout_batches
-            and "prompt_lengths" in rollout_batches
-            and "response_lengths" in rollout_batches
-        )
-        batch_size = rollout_batches["input_ids"].size(0)
-        assert all(v.size(0) == batch_size for v in rollout_batches.values())
-        assert all(v.size(0) == 1 for v in rollout_batch_pad.values())
-        for k in rollout_batches.keys():
-            assert rollout_batches[k].dtype == rollout_batch_pad[k].dtype, (
-                f"batch dtype mismatch: key: {k}, dtype: {rollout_batches[k].dtype}, {rollout_batch_pad[k].dtype}"
-            )
-            assert rollout_batches[k].shape[1:] == rollout_batch_pad[k].shape[1:], (
-                f"batch shape mismatch: key: {k}, shape: {rollout_batches[k].shape}, {rollout_batch_pad[k].shape}"
-            )
-        rollout_batches = {k: v.cpu() for k, v in rollout_batches.items()}
-        rollout_batch_pad = {k: v.cpu() for k, v in rollout_batch_pad.items()}
-
-        # 1. Allgather data
-        gathered_rollout_batches = [{} for _ in range(dp_world_size)]
-        for k in sorted(rollout_batches.keys()):
-            rollout_batch_values = [None for _ in range(dp_world_size)]
-            torch.distributed.all_gather_object(
-                rollout_batch_values, rollout_batches[k], group=dp_group
-            )
-            for gathered_batch, value in zip(
-                gathered_rollout_batches, rollout_batch_values
-            ):
-                gathered_batch[k] = value
-
-        global_batch_size = batch_size = sum(
-            b["input_ids"].size(0) for b in gathered_rollout_batches
-        )
-
-        # 2. Merge data and pad data to fixed length
-        if global_batch_size % (dp_world_size * split_fix_chunk) == 0:
-            pad_size = 0
-        else:
-            pad_size = (dp_world_size * split_fix_chunk) - (
-                global_batch_size % (dp_world_size * split_fix_chunk)
-            )
-        # make sure dp_world_size * split_fix_chunk (dp size * self.num_train_steps * self.cfg.actor.micro_batch_size) can be divided by global_batch_size
-        merged_rollout_batches = {}
-        for key in rollout_batches.keys():
-            merged_rollout_batches[key] = torch.cat(
-                [rollout_batches[key] for rollout_batches in gathered_rollout_batches]
-                + [rollout_batch_pad[key]] * pad_size,
-                dim=0,
-            )
-
-        # 3. get length of each sample
-        sample_lengths = (
-            merged_rollout_batches["prompt_lengths"]
-            + merged_rollout_batches["response_lengths"]
-        ).tolist()
-
-        # 4. Calc partitions
-        partitions = partitioning_tool(
-            seqlen_list=sample_lengths,
-            k_partitions=dp_world_size,
-            equal_size=True,
-        )
-        self_partition = partitions[dp_rank]
-
-        # 5. Get indices of samples for current rank
-        selected_rollout_batches = {
-            k: v[self_partition] for k, v in merged_rollout_batches.items()
-        }
-
-        return selected_rollout_batches
-
     def gather_and_balance_globally(self):
         global_rollout_batch = type(self)()
 
@@ -771,8 +845,13 @@ def broadcast_tensor(
     - The broadcasted tensor.
     """
 
+    device = (
+        "cpu"
+        if torch.distributed.get_backend(group) == "gloo"
+        else Worker.torch_platform.current_device()
+    )
     if torch.distributed.get_rank() == src:
-        tensor = tensor.to(Worker.torch_device_type)
+        tensor = tensor.to(device)
         if dtype:
             tensor = tensor.to(dtype)
 
@@ -785,7 +864,7 @@ def broadcast_tensor(
         torch.distributed.broadcast_object_list(metadata, src, group)
 
         dtype, input_shape = metadata
-        tensor = torch.empty(input_shape, dtype=dtype, device="cuda")
+        tensor = torch.empty(input_shape, dtype=dtype, device=device)
         torch.distributed.broadcast(tensor, src, group)
     return tensor
 
@@ -962,12 +1041,18 @@ def masked_normalization(
             op=torch.distributed.ReduceOp.SUM,
             group=group,
         )
-    mean = x_sum / factor
-    meansq = x_sum_sq / factor
-    var = meansq - mean**2
+    safe_factor = factor.clamp(min=1)
+    mean = x_sum / safe_factor
+    meansq = x_sum_sq / safe_factor
+    var = (meansq - mean**2).clamp(min=0)
     if unbiased:
-        var *= factor / (factor - 1)
-    return ((x - mean) / (var.sqrt() + eps)).float()
+        var = torch.where(
+            factor > 1,
+            var * factor / (factor - 1).clamp(min=1),
+            torch.zeros_like(var),
+        )
+    normalized = ((x - mean) / (var.sqrt() + eps)).float()
+    return torch.where(factor > 0, normalized, torch.zeros_like(normalized))
 
 
 def masked_stats(x: torch.Tensor, mask: Optional[torch.Tensor] = None) -> torch.Tensor:
@@ -1085,12 +1170,26 @@ def all_reduce_dict(
     dictionary, dtype=torch.float32, group=None, op=torch.distributed.ReduceOp.SUM
 ):
     keys = sorted(dictionary)
+    is_gloo = (
+        torch.distributed.is_initialized()
+        and torch.distributed.get_backend(group) == "gloo"
+    )
+    device = "cpu" if is_gloo else Worker.torch_platform.current_device()
     tensor = torch.as_tensor(
         [dictionary[k] for k in keys],
         dtype=dtype,
-        device=Worker.torch_platform.current_device(),
+        device=device,
     )
-    torch.distributed.all_reduce(tensor, op=op, group=group)
+    use_gloo_avg = op == torch.distributed.ReduceOp.AVG and is_gloo
+    reduce_op = torch.distributed.ReduceOp.SUM if use_gloo_avg else op
+    torch.distributed.all_reduce(tensor, op=reduce_op, group=group)
+    if use_gloo_avg:
+        world_size = torch.distributed.get_world_size(group)
+        tensor = (
+            tensor / world_size
+            if tensor.is_floating_point()
+            else torch.div(tensor, world_size, rounding_mode="trunc")
+        )
     return dict(zip(keys, tensor.tolist()))
 
 
@@ -1126,20 +1225,14 @@ class _VocabParallelEntropyAndCrossEntropy(torch.autograd.Function):
         softmax = exp_logits.div_(sum_exp_logits)
         sum_exp_logits_log = sum_exp_logits.log()
 
-        entropy = torch.zeros_like(logits_max.squeeze(-1))
-
-        sum_softmax_times_logits = (softmax * vocab_parallel_logits).sum(
+        sum_softmax_times_norm_logits = (softmax * norm_logits).sum(
             dim=-1, keepdim=True
         )
         torch.distributed.all_reduce(
-            sum_softmax_times_logits,
+            sum_softmax_times_norm_logits,
             group=parallel_state.get_tensor_model_parallel_group(),
         )
-        entropy = (
-            logits_max.squeeze(-1)
-            + sum_exp_logits_log.squeeze(-1)
-            - sum_softmax_times_logits.squeeze(-1)
-        )
+        entropy = (sum_exp_logits_log - sum_softmax_times_norm_logits).squeeze(-1)
 
         partition_vocab_size = norm_logits.size(-1)
         rank = parallel_state.get_tensor_model_parallel_rank()
@@ -1185,7 +1278,7 @@ class _VocabParallelEntropyAndCrossEntropy(torch.autograd.Function):
             ctx.save_for_backward(
                 softmax,
                 norm_logits,
-                sum_softmax_times_logits,
+                sum_softmax_times_norm_logits,
                 target_mask,
                 masked_target_1d,
                 calculate_entropy_tensor,
@@ -1208,7 +1301,7 @@ class _VocabParallelEntropyAndCrossEntropy(torch.autograd.Function):
         (
             softmax,
             norm_logits,
-            sum_softmax_times_logits,
+            sum_softmax_times_norm_logits,
             target_mask,
             masked_target_1d,
             calculate_entropy_tensor,
@@ -1218,14 +1311,16 @@ class _VocabParallelEntropyAndCrossEntropy(torch.autograd.Function):
         vocab_size = ctx.vocab_size
         calculate_entropy_loss = calculate_entropy_tensor.item()
 
-        grad_input = torch.zeros_like(softmax)
         if grad_ce is not None:
             from megatron.core.tensor_parallel.cross_entropy import (
                 VocabParallelCrossEntropy as _CEUtils,
             )
 
-            grad_2d, arange_1d, softmax_update, ce_grad_input = (
-                _CEUtils.prepare_gradient_calculation_operands(softmax, target_mask)
+            # Core writes the CE gradient in place. Entropy backward still needs p.
+            grad_2d, arange_1d, softmax_update, grad_input = (
+                _CEUtils.prepare_gradient_calculation_operands(
+                    softmax.clone(), target_mask
+                )
             )
 
             if label_smoothing > 0:
@@ -1234,24 +1329,25 @@ class _VocabParallelEntropyAndCrossEntropy(torch.autograd.Function):
                     1.0 - smoothing
                 ) * softmax_update
                 grad_2d[arange_1d, :] -= smoothing / vocab_size
-                grad_input += ce_grad_input * grad_ce.unsqueeze(dim=-1)
+                grad_input.mul_(grad_ce.unsqueeze(dim=-1))
             else:
-                ce_grad_result = _CEUtils.calculate_gradients(
+                grad_input = _CEUtils.calculate_gradients(
                     grad_2d,
                     arange_1d,
                     masked_target_1d,
                     softmax_update,
-                    ce_grad_input,
+                    grad_input,
                     grad_ce,
                 )
-                grad_input += ce_grad_result
+        else:
+            grad_input = torch.zeros_like(softmax)
 
         # Memory optimized entropy gradient with chunking
         if (
             calculate_entropy_loss
             and grad_entropy is not None
             and norm_logits is not None
-            and sum_softmax_times_logits is not None
+            and sum_softmax_times_norm_logits is not None
         ):
             batch_size, seq_len, vocab_size = softmax.shape
             chunk_size = min(128, seq_len)
@@ -1261,13 +1357,13 @@ class _VocabParallelEntropyAndCrossEntropy(torch.autograd.Function):
 
                 softmax_chunk = softmax[:, start_idx:end_idx, :]
                 norm_logits_chunk = norm_logits[:, start_idx:end_idx, :]
-                sum_softmax_times_logits_chunk = sum_softmax_times_logits[
+                sum_softmax_times_norm_logits_chunk = sum_softmax_times_norm_logits[
                     :, start_idx:end_idx, :
                 ]
                 grad_entropy_chunk = grad_entropy[:, start_idx:end_idx]
 
                 grad_entropy_expanded = grad_entropy_chunk.unsqueeze(dim=-1)
-                sum_expanded = sum_softmax_times_logits_chunk
+                sum_expanded = sum_softmax_times_norm_logits_chunk
                 grad_entropy_input_chunk = (
                     grad_entropy_expanded
                     * softmax_chunk

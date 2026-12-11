@@ -19,7 +19,7 @@
 
 from __future__ import annotations
 
-from loongforge.embodied.engine.engine import CheckpointValue
+from loongforge.engines.torch.engine import CheckpointValue
 
 from rlinf.scheduler.worker.worker import WorkerMeta
 

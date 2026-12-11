@@ -22,7 +22,7 @@ from __future__ import annotations
 from typing import Protocol, runtime_checkable
 
 import torch
-from loongforge.embodied.engine.engine import (
+from loongforge.engines.torch.engine import (
     CheckpointValue,
     ModelArgument,
 )

@@ -22,8 +22,8 @@ from __future__ import annotations
 from math import isfinite
 from typing import Protocol, runtime_checkable
 
-from loongforge.embodied.engine.engine import OptimizerParamGroup
-from loongforge.embodied.train.training_args import TrainingArgs
+from loongforge.engines.torch.engine import OptimizerParamGroup
+from loongforge.training.torch_args import TrainingArgs
 from omegaconf import DictConfig
 from torch import nn
 

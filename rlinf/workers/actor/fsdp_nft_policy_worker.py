@@ -33,7 +33,6 @@ from rlinf.scheduler.worker.worker import Worker, WorkerMeta
 from rlinf.utils.distributed import all_reduce_dict
 from rlinf.utils.metric_utils import append_to_dict
 from rlinf.utils.nested_dict_process import (
-    process_nested_dict_for_train,
     put_tensor_device,
     split_dict_to_chunk,
 )
@@ -44,6 +43,8 @@ from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
 
 class NFTMethods(metaclass=WorkerMeta):
     """Embodied FSDP policy worker for NFT with off-policy support."""
+
+    _nft_env_name: str | None = None
 
     # =======================================================================
     # Initialization & Rollout Model Management
@@ -77,18 +78,19 @@ class NFTMethods(metaclass=WorkerMeta):
                 self.load_optimizer(self.device)
 
         self.model.train()
-        rollout_size = (
-            self.rollout_batch["prev_logprobs"].shape[0]
-            * self.rollout_batch["prev_logprobs"].shape[1]
+        self._order_training_batch()
+        assert len(self.rollout_batches) == 1, (
+            "NFT training expects every env to share one observation format "
+            f"and model I/O pool, got {len(self.rollout_batches)} pools; align "
+            "observations with env.train.policy_obs and do not split training "
+            "envs across multiple actor.model.envs profiles."
         )
-        g = torch.Generator()
-        g.manual_seed(self.cfg.actor.seed + self._rank)
-        shuffle_id = torch.randperm(rollout_size, generator=g)
-
+        self.rollout_batch = self.rollout_batches[0]
+        assert len(self._pool_env_names) == 1, (
+            f"Expected 1 pool env name for NFT training, got {len(self._pool_env_names)}."
+        )
+        self._nft_env_name = self._pool_env_names[0]
         with torch.no_grad():
-            self.rollout_batch = process_nested_dict_for_train(
-                self.rollout_batch, shuffle_id
-            )
             self._precompute_nft_training_inputs()
 
         if tau < 1.0:
@@ -170,12 +172,7 @@ class NFTMethods(metaclass=WorkerMeta):
                 self.torch_platform.empty_cache()
 
                 grad_norm, lr_list = self.optimizer_step()
-                data = {
-                    "actor/grad_norm": grad_norm,
-                    "actor/lr": lr_list[0],
-                }
-                if len(lr_list) > 1:
-                    data["critic/lr"] = lr_list[1]
+                data = self.build_optimizer_step_metrics(grad_norm, lr_list)
                 append_to_dict(metrics, data)
         # put LR scheduler step here
         self.step_scheduler()
@@ -235,6 +232,11 @@ class NFTMethods(metaclass=WorkerMeta):
                     "forward_inputs": forward_inputs,
                     "nft_inputs": {"x_t": x_t, "timesteps": timesteps},
                     "compute_values": False,
+                    **(
+                        {"env_name": self._nft_env_name}
+                        if self._nft_env_name is not None
+                        else {}
+                    ),
                 }
             )
         loss, metrics = compute_nft_loss(
@@ -281,6 +283,11 @@ class NFTMethods(metaclass=WorkerMeta):
                         {
                             "forward_type": ForwardType.NFT,
                             "forward_inputs": fi_slice,
+                            **(
+                                {"env_name": self._nft_env_name}
+                                if self._nft_env_name is not None
+                                else {}
+                            ),
                             "nft_inputs": {
                                 "x_t": xcur[start:end].to(device=self.device),
                                 "timesteps": t[start:end].to(device=self.device),

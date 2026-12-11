@@ -23,7 +23,7 @@ from dataclasses import asdict, fields
 from math import isfinite
 from typing import TypeAlias, get_args, get_origin
 
-from loongforge.embodied.train.training_args import TrainingArgs
+from loongforge.training.torch_args import TrainingArgs
 from omegaconf import DictConfig, OmegaConf
 from pydantic import JsonValue
 

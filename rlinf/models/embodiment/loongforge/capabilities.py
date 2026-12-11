@@ -22,7 +22,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 import torch
-from loongforge.embodied.model.rl_interface import SupervisedRequest, TensorBatch
+from loongforge.models.embodied.rl_interface import SupervisedRequest, TensorBatch
 from omegaconf import DictConfig
 from torch import nn
 
@@ -30,7 +30,7 @@ from rlinf.models.embodiment.base_policy import BasePolicy
 from rlinf.models.embodiment.loongforge.policy import LoongForgePolicy
 
 if TYPE_CHECKING:
-    from loongforge.embodied.engine.engine import ModelArgument
+    from loongforge.engines.torch.engine import ModelArgument
 
 
 @runtime_checkable
