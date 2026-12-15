@@ -16,7 +16,6 @@ import copy
 import os
 from typing import Callable, Optional
 
-import torch
 from omegaconf import DictConfig, open_dict
 
 from rlinf.config import (
@@ -113,15 +112,17 @@ def register_model(
     model_builder: ModelBuilder,
     category: str = "embodied",
     force: bool = False,
-    builder_owns_setup: bool = False,
     obs_contract: ObsContract = ObsContract.STATE,
     validate_env_cfg: Optional[ModelEnvCfgValidator] = None,
+    *,
+    builder_owns_setup: bool = False,
 ) -> None:
     """Register a model builder (and optional per-env config validator) for cfg.model_type.
 
     ``obs_contract`` declares the observation shape the policy consumes at its
     training entry point, so config validation can match a policy to an
     algorithm without instantiating the model.
+    Set ``builder_owns_setup`` when the builder handles device placement and LoRA.
     """
     if not model_type:
         raise ValueError("model_type must be a non-empty string.")
@@ -165,11 +166,6 @@ def validate_model_env_cfg(
 
 
 def _register_builtin_models():
-    def _build_loongforge(cfg: DictConfig, torch_dtype: torch.dtype) -> torch.nn.Module:
-        from rlinf.models.embodiment.loongforge.policy import get_model
-
-        return get_model(cfg, torch_dtype)
-
     def _build_openvla(cfg: DictConfig, torch_dtype):
         from rlinf.models.embodiment.openvla import get_model
 
@@ -531,13 +527,17 @@ def _register_builtin_models():
         category="embodied",
         force=True,
     )
-    register_model(
-        SupportedModel.LOONGFORGE.value,
-        _build_loongforge,
-        category="embodied",
-        force=True,
-        builder_owns_setup=True,
-    )
+    try:
+        from loongforge.integrations.rlinf import register
+    except ModuleNotFoundError as exc:
+        if exc.name not in {
+            "loongforge",
+            "loongforge.integrations",
+            "loongforge.integrations.rlinf",
+        }:
+            raise
+    else:
+        register()
 
 
 _register_builtin_models()
@@ -576,9 +576,14 @@ def merge_lora(model, path: str, scale: float):
     return merged
 
 
+def get_model_builder(model_type: str) -> ModelBuilder | None:
+    """Return the builder selected by the current process's model registry."""
+    return _MODEL_REGISTRY.get(model_type)
+
+
 def get_model(cfg: DictConfig):
     model_type = str(cfg.model_type)
-    model_builder = _MODEL_REGISTRY.get(model_type)
+    model_builder = get_model_builder(model_type)
     if model_builder is None:
         return None
 
@@ -593,7 +598,7 @@ def get_model(cfg: DictConfig):
 
     torch_dtype = torch_dtype_from_precision(model_cfg.precision)
     model = model_builder(model_cfg, torch_dtype)
-    if _MODEL_BUILDERS_OWN_SETUP[model_type]:
+    if _MODEL_BUILDERS_OWN_SETUP.get(model_type, False):
         return model
 
     if (

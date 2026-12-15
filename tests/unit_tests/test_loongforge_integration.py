@@ -358,6 +358,68 @@ def test_role_views_and_host_defaults(
         build_training_args(root_config, 1)
 
 
+def test_recipe_name_selects_the_builder_and_preserves_native_fastwam(
+    cpu_hardware: None, root_config: DictConfig
+) -> None:
+    from loongforge.integrations.rlinf import build_model
+
+    from rlinf.models import get_model_builder
+
+    assert get_model_builder("loongforge_pi05") is build_model
+    assert get_model_builder("pi05") is not build_model
+    assert get_model_builder("loongforge_fastwam") is build_model
+    assert get_model_builder("fastwam") not in (None, build_model)
+
+    model = root_config.actor.model
+    del model.loongforge_model_type
+    model.model_type = "loongforge_gr00t_n1_6"
+    root_config.rollout.expert_model = None
+    cfg = validate_cfg(root_config)
+    assert cfg.rollout.model.model_type == "loongforge_gr00t_n1_6"
+    assert "loongforge_model_type" not in cfg.actor.model
+    root_config.rollout.model = {"action_dim": 3}
+    with pytest.raises(ValueError, match="same action_dim"):
+        validate_cfg(root_config)
+
+
+def test_registered_builder_serves_training_and_rollout_roles(
+    monkeypatch: pytest.MonkeyPatch, cpu_hardware: None, root_config: DictConfig
+) -> None:
+    """A process-local override must also build the actor and its reference."""
+    from loongforge.integrations import rlinf as extension
+
+    import rlinf.models as models
+    from rlinf.hybrid_engines.loongforge.training import build_role_policy
+
+    build_model = extension.build_model
+    calls = []
+
+    def builder(cfg: DictConfig, torch_dtype: torch.dtype) -> nn.Module:
+        calls.append((cfg.role, torch_dtype))
+        return build_model(cfg, torch_dtype)
+
+    monkeypatch.setattr(models, "_MODEL_REGISTRY", models._MODEL_REGISTRY.copy())
+    monkeypatch.setattr(extension, "build_model", builder)
+    extension.register()
+    root_config.algorithm.loss_type = "embodied_nft"
+    root_config.actor.reference_model = {"precision": "bf16"}
+    cfg = validate_cfg(root_config)
+    actor = build_role_policy(cfg.actor.model)
+    reference = build_role_policy(cfg.actor.reference_model)
+    rollout = get_host_model(cfg.rollout.model)
+    expert = get_host_model(cfg.rollout.expert_model)
+    assert calls == [
+        ("actor", torch.float32),
+        ("reference", torch.float32),
+        ("rollout", torch.float32),
+        ("expert", torch.float32),
+    ]
+    assert actor.training
+    for frozen in (reference, rollout, expert):
+        assert not frozen.training
+        frozen.load_state_dict(actor.state_dict(), strict=True)
+
+
 def test_role_interpolations_and_expert_config(
     cpu_hardware: None, root_config: DictConfig
 ) -> None:

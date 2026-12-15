@@ -42,6 +42,67 @@ from rlinf.models.embodiment.base_policy import ForwardType
 from rlinf.models.embodiment.loongforge.policy import LoongForgePolicy, get_model
 
 
+@pytest.mark.parametrize(
+    "selector",
+    [
+        {"model_type": "loongforge_pi05"},
+        {"model_type": "loongforge", "loongforge_model_type": "pi05"},
+    ],
+)
+def test_native_pi05_recipe_loads_weights_before_algorithm_checks(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, selector: dict[str, str]
+) -> None:
+    from loongforge.models.embodied.pi05 import modeling_pi05 as pi05
+
+    from rlinf.models import get_model as build_registered_model
+    from rlinf.models.embodiment.loongforge.capabilities import (
+        validate_policy_capabilities,
+    )
+
+    # Keep the native policy, action projections and checkpoint loader on CPU.
+    monkeypatch.setattr(
+        pi05, "_get_gemma_config", lambda variant: pi05._GemmaConfig(8, 1, 16, 1, 1, 8)
+    )
+    monkeypatch.setattr(
+        pi05, "PaliGemmaWithExpertModel", lambda *args, **kwargs: torch.nn.Linear(8, 8)
+    )
+    cfg = OmegaConf.create(
+        {
+            **selector,
+            "model_options": {"action_horizon": 4, "compile_model": False},
+            "precision": "fp32",
+            "role": "actor",
+            "env_type": "libero",
+            "device": "cpu",
+            "is_lora": False,
+            "load_to_device": False,
+        }
+    )
+    precision = torch.get_float32_matmul_precision()
+    try:
+        actor = build_registered_model(cfg)
+        assert isinstance(actor.policy, pi05.PI05Policy)
+        assert actor.policy.model.config.chunk_size == 4
+        save_file(actor.policy.model.state_dict(), tmp_path / "model.safetensors")
+        cfg.model_path = str(tmp_path)
+        cfg.role = "rollout"
+        rollout = build_registered_model(cfg)
+    finally:
+        torch.set_float32_matmul_precision(precision)
+    assert not rollout.training
+    assert not any(parameter.requires_grad for parameter in rollout.parameters())
+    torch.testing.assert_close(rollout.state_dict(), actor.state_dict(), rtol=0, atol=0)
+    assert actor.rl_capabilities == RLCapabilities()
+    with pytest.raises(NotImplementedError, match="sample"):
+        rollout.predict_action_batch({})
+    with pytest.raises(NotImplementedError, match="replay"):
+        actor.default_forward(forward_inputs={})
+    with pytest.raises(ValueError, match="sampling and replay"):
+        validate_policy_capabilities(
+            actor, OmegaConf.create({"algorithm": {"loss_type": "embodied_ppo"}})
+        )
+
+
 @pytest.mark.parametrize("version", ["6", "7"])
 @pytest.mark.parametrize("compute_dtype", [torch.float32, torch.bfloat16])
 def test_generic_builder_owned_lora_and_roundtrip(
@@ -597,3 +658,130 @@ def test_supervised_capability_requires_lerobot_owner(
     bridge = LoongForgePolicy(policy, env_type="categorical", role="actor")
     with pytest.raises(NotImplementedError, match="LeRobot"):
         bridge.prepare_lerobot_sft_batch({})
+
+
+def test_xvla_chunk_ppo_replays_sampled_actions(tmp_path: Path) -> None:
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import CLIPImageProcessor, PreTrainedTokenizerFast
+
+    from rlinf.algorithms.losses import compute_ppo_actor_critic_loss
+    from rlinf.algorithms.utils import preprocess_loss_inputs
+    from rlinf.models import get_model as build_registered_model
+
+    tokenizer = Tokenizer(
+        models.WordLevel(
+            {"<pad>": 0, "<unk>": 1, "move": 2, "left": 3, "right": 4},
+            unk_token="<unk>",
+        )
+    )
+    tokenizer.pre_tokenizer = pre_tokenizers.Whitespace()
+    PreTrainedTokenizerFast(
+        tokenizer_object=tokenizer, unk_token="<unk>", pad_token="<pad>"
+    ).save_pretrained(tmp_path)
+    CLIPImageProcessor(
+        size={"shortest_edge": 64}, crop_size={"height": 64, "width": 64}
+    ).save_pretrained(tmp_path)
+    cfg = OmegaConf.create(
+        {
+            "model_type": "loongforge_xvla",
+            "model_options": {
+                "hidden_size": 64,
+                "depth": 1,
+                "num_heads": 4,
+                "enable_torch_compile": False,
+                "action_head_attn_use_fa2": False,
+                "florence_config": {
+                    "projection_dim": 64,
+                    "vocab_size": 128,
+                    "text_config": {
+                        "vocab_size": 128,
+                        "d_model": 64,
+                        "decoder_attention_heads": 4,
+                        "encoder_attention_heads": 4,
+                        "encoder_layers": 1,
+                        "decoder_layers": 1,
+                        "num_hidden_layers": 1,
+                        "sdpa_use_fa2": False,
+                    },
+                    "vision_config": {
+                        "dim_embed": [16, 32, 64, 128],
+                        "num_heads": [1, 2, 4, 8],
+                        "num_groups": [1, 2, 4, 8],
+                        "depths": [1, 1, 1, 1],
+                        "projection_dim": 64,
+                        "window_use_fa2": False,
+                    },
+                },
+            },
+            "tokenizer_path": str(tmp_path),
+            "device": "cpu",
+            "env_type": "libero",
+            "role": "actor",
+            "precision": "fp32",
+            "is_lora": False,
+            "load_to_device": False,
+            "action_dim": 7,
+            "num_action_chunks": 4,
+        }
+    )
+    actor = build_registered_model(cfg)
+    cfg.role = "rollout"
+    rollout = build_registered_model(cfg)
+    rollout.load_state_dict(actor.state_dict())
+    assert not any(p.requires_grad for p in rollout.parameters())
+    obs = {
+        "main_images": torch.randint(256, (2, 64, 64, 3), dtype=torch.uint8),
+        "wrist_images": torch.randint(256, (2, 64, 64, 3), dtype=torch.uint8),
+        "states": torch.randn(2, 8),
+        "task_descriptions": ["move left", "move right"],
+    }
+    actions, info = rollout.predict_action_batch(obs)
+    assert actions.shape == (2, 4, 7)
+    assert torch.isfinite(actions).all()
+
+    def replay():
+        return actor(
+            forward_inputs=info["forward_inputs"],
+            prev_logprobs=info["prev_logprobs"],
+            compute_values=True,
+            compute_entropy=True,
+        )
+
+    out = replay()
+    torch.testing.assert_close(
+        out["logprobs"], info["prev_logprobs"], rtol=0, atol=1e-3
+    )
+    torch.testing.assert_close(out["values"], info["prev_values"])
+    assert torch.isfinite(out["entropy"]).all()
+    inputs = preprocess_loss_inputs(
+        logprobs=out["logprobs"],
+        old_logprobs=info["prev_logprobs"],
+        values=out["values"],
+        prev_values=info["prev_values"],
+        advantages=torch.tensor([1.0, -1.0]),
+        returns=torch.tensor([0.8, -0.1]),
+        loss_mask=torch.ones(2, dtype=torch.bool),
+        logprob_type="chunk_level",
+        reward_type="chunk_level",
+        single_action_dim=7,
+    )
+    loss, _ = compute_ppo_actor_critic_loss(
+        **inputs,
+        clip_ratio_low=0.2,
+        clip_ratio_high=0.2,
+        value_clip=0.2,
+        huber_delta=10.0,
+    )
+    optimizer = torch.optim.AdamW(actor.parameters(), lr=1e-5)
+    loss.backward()
+    for name, param in actor.named_parameters():
+        if ".action_decoder." in name or ".value_head." in name:
+            assert param.grad is not None and torch.isfinite(param.grad).all()
+        else:
+            assert not param.requires_grad and param.grad is None
+    optimizer.step()
+    updated = replay()
+    assert not torch.equal(updated["logprobs"], out["logprobs"])
+    assert not torch.equal(updated["values"], out["values"])
+    _, evaluation = rollout.predict_action_batch(obs, mode="eval")
+    assert evaluation["prev_logprobs"] is None

@@ -106,9 +106,7 @@ class LoongForgeNFTLifecycle(metaclass=WorkerMeta):
                 if restore_training_model:
                     self.offload_param_and_grad()
                 if self.reference_model is None:
-                    policy = build_role_policy(
-                        self.cfg.actor.reference_model, self.engine.compute_dtype
-                    )
+                    policy = build_role_policy(self.cfg.actor.reference_model)
                     get_policy_owner(policy).prepare_nft_reference_model()
                     policy.eval()
                     policy.requires_grad_(False)

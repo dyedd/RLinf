@@ -190,9 +190,7 @@ class LoongForgeSACLifecycle(metaclass=WorkerMeta):
         self.target_shadow = {}
         self.target_model_initialized = False
         if initialize_target:
-            target_policy = build_role_policy(
-                self.cfg.actor.reference_model, self.engine.compute_dtype
-            )
+            target_policy = build_role_policy(self.cfg.actor.reference_model)
             target_policy.eval()
             target_policy.requires_grad_(False)
             self.target_model = self.engine.prepare_inference_model(target_policy)

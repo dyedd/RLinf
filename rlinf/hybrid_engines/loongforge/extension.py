@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING
 from omegaconf import DictConfig, OmegaConf, open_dict
 
 from rlinf.hybrid_engines.loongforge.config import build_training_args
+from rlinf.models import get_model_builder
 
 if TYPE_CHECKING:
     from rlinf.scheduler.worker.worker import Worker
@@ -116,6 +117,8 @@ def get_actor_worker(cfg: DictConfig) -> type[Worker]:
 
 def validate_cfg(cfg: DictConfig) -> DictConfig:
     """Validate role settings and defer expanded adapter targets to construction."""
+    from loongforge.integrations.rlinf import build_model
+
     from rlinf.models.embodiment.loongforge.policy import (
         PolicyConfig,
         resolve_lora_config,
@@ -133,16 +136,20 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
         or cfg.runner.get("task_type") == "embodied_eval"
     )
     actor_model_type = cfg.actor.model.model_type
+    lf_actor = get_model_builder(actor_model_type) is build_model
     if not only_eval:
         rollout_model = OmegaConf.merge(cfg.actor.model, cfg.rollout.model)
         if rollout_model.model_type != actor_model_type:
             raise ValueError(
                 "Learner actor and rollout must use the same model_type for weight synchronization."
             )
-        if actor_model_type == "loongforge":
+        if lf_actor:
             for model_field in (
                 "loongforge_model_type",
                 "model_options",
+                "tokenizer_path",
+                "dataset_statistics_path",
+                "denoising_steps",
                 "rl_head_config",
                 "action_dim",
                 "num_action_chunks",
@@ -212,10 +219,11 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
     feature_model = cfg.rollout.get("rlt_feature_model")
     if feature_model:
         role_blocks.append(("rollout.rlt_feature_model", "expert", feature_model))
+    role_options: dict[str, PolicyConfig] = {}
     for model_path, role, source_model in role_blocks:
         if (
-            source_model.get("model_type", cfg.actor.model.model_type)
-            == cfg.actor.model.model_type
+            source_model is not cfg.actor.model
+            and source_model.get("model_type", actor_model_type) == actor_model_type
         ):
             source_model = OmegaConf.merge(cfg.actor.model, source_model)
         model_view = OmegaConf.create(
@@ -256,6 +264,7 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
             and explicit_environment != environment_type
         ):
             raise ValueError(f"{model_path}.env_type must match {environment_type!r}.")
+        lf_model = get_model_builder(model_view.model_type) is build_model
         with open_dict(model_view):
             model_view.role = role
             model_view.env_type = environment_type
@@ -271,15 +280,18 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
                     if model_view.model_type == cfg.actor.model.model_type
                     else False
                 )
-            if "precision" not in model_view:
+            # The training engine also prepares the frozen reference model.
+            if "precision" not in model_view or (
+                lf_model and role in {"actor", "reference"}
+            ):
                 model_view.precision = {
                     "float32": "fp32",
                     "float16": "fp16",
                     "bfloat16": "bf16",
                 }[training_args.dtype]
-        if model_view.model_type == "loongforge":
+        if lf_model:
             model_view.pop("expected_lora_target_modules", None)
-            PolicyConfig.model_validate(
+            role_options[role] = PolicyConfig.model_validate(
                 OmegaConf.to_container(model_view, resolve=True)
             )
             if role == "actor" and cfg.algorithm.loss_type in {
@@ -291,24 +303,13 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
                     "The LF model protocol does not declare a Q-function operation for SAC or RLT."
                 )
         OmegaConf.update(validated, model_path, model_view, merge=False, force_add=True)
-    if (
-        not only_eval
-        and actor_model_type == "loongforge"
-        and validated.actor.model.is_lora
-    ):
-        actor_options = PolicyConfig.model_validate(
-            OmegaConf.to_container(validated.actor.model, resolve=True)
-        )
-        rollout_options = PolicyConfig.model_validate(
-            OmegaConf.to_container(validated.rollout.model, resolve=True)
-        )
+    if not only_eval and lf_actor and validated.actor.model.is_lora:
+        peers = ("actor", "rollout")
         adapter_configurations = [
-            resolve_lora_config(options).to_dict()
-            for options in (actor_options, rollout_options)
+            resolve_lora_config(role_options[role]).to_dict() for role in peers
         ]
-        for role_index, (role, options) in enumerate(
-            (("actor", actor_options), ("rollout", rollout_options))
-        ):
+        for role_index, role in enumerate(peers):
+            options = role_options[role]
             adapter_configuration = adapter_configurations[role_index]
             peer_configuration = adapter_configurations[1 - role_index]
             if (

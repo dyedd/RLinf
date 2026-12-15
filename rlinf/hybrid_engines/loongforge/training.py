@@ -42,24 +42,26 @@ from torch.optim.lr_scheduler import LRScheduler
 from rlinf.config import SupportedModel
 from rlinf.hybrid_engines.loongforge.config import build_training_args
 from rlinf.hybrid_engines.loongforge.optimizer import build_parameter_groups
-from rlinf.models import get_model as get_native_model
+from rlinf.models import get_model
 from rlinf.models.embodiment.loongforge.capabilities import (
     get_policy_owner,
     validate_policy_capabilities,
 )
-from rlinf.models.embodiment.loongforge.policy import get_model
+from rlinf.models.embodiment.loongforge.policy import LoongForgePolicy
 from rlinf.scheduler.cluster.cluster import Cluster
 from rlinf.scheduler.worker.worker import Worker, WorkerMeta
 
+_REPLAY_WITH_PREVIOUS_LOGPROBS = {
+    SupportedModel.GR00T,
+    SupportedModel.GR00T_N1D6,
+    SupportedModel.GR00T_N1D7,
+    SupportedModel.ABOT_M0,
+}
 
-def build_role_policy(
-    model_config: DictConfig, compute_dtype: torch.dtype
-) -> nn.Module:
+
+def build_role_policy(model_config: DictConfig) -> nn.Module:
     """Construct the configured role through its registered model owner."""
-    if model_config.model_type == "loongforge":
-        model = get_model(model_config, torch_dtype=compute_dtype)
-    else:
-        model = get_native_model(model_config)
+    model = get_model(model_config)
     if not isinstance(model, nn.Module):
         raise ValueError(
             f"Expected an embodied policy builder for {model_config.model_type!r}."
@@ -146,7 +148,10 @@ class LoongForgeActorRuntime(metaclass=WorkerMeta):
         return self.engine.optimizer_offloaded
 
     def model_provider_func(self) -> nn.Module:
-        model = build_role_policy(self.cfg.actor.model, self.engine.compute_dtype)
+        model = build_role_policy(self.cfg.actor.model)
+        self._is_loongforge_policy = isinstance(
+            get_policy_owner(model), LoongForgePolicy
+        )
         checkpoint_path = self.cfg.runner.get("ckpt_path")
         if checkpoint_path:
             weights = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
@@ -252,41 +257,22 @@ class LoongForgeActorRuntime(metaclass=WorkerMeta):
     def get_forward_kwargs(
         self, prev_logprobs: torch.Tensor | None = None, *, recompute: bool = False
     ) -> dict[str, torch.Tensor | float | int]:
-        if self.cfg.actor.model.model_type == "loongforge":
-            return (
-                {}
-                if recompute or prev_logprobs is None
-                else {"prev_logprobs": prev_logprobs}
-            )
         model_type = SupportedModel(self.cfg.actor.model.model_type)
-        if recompute:
-            if model_type not in {SupportedModel.OPENVLA, SupportedModel.OPENVLA_OFT}:
-                return {}
-            sampling_config = self.cfg.rollout.sampling_params
-            return {
-                "temperature": sampling_config.temperature_train,
-                "top_k": sampling_config.top_k,
-            }
-        if model_type in {
-            SupportedModel.OPENVLA,
-            SupportedModel.OPENVLA_OFT,
-            SupportedModel.PI0_FAST,
-        }:
-            sampling_config = self.cfg.rollout.sampling_params
-            temperature = sampling_config.temperature_train
-            if model_type == SupportedModel.PI0_FAST and not sampling_config.do_sample:
+        if model_type in {SupportedModel.OPENVLA, SupportedModel.OPENVLA_OFT} or (
+            model_type == SupportedModel.PI0_FAST and not recompute
+        ):
+            sampling = self.cfg.rollout.sampling_params
+            temperature = sampling.temperature_train
+            if model_type == SupportedModel.PI0_FAST and not sampling.do_sample:
                 temperature = 1.0
-            return {"temperature": temperature, "top_k": sampling_config.top_k}
+            return {"temperature": temperature, "top_k": sampling.top_k}
         if (
             not recompute
             and prev_logprobs is not None
-            and model_type
-            in {
-                SupportedModel.GR00T,
-                SupportedModel.GR00T_N1D6,
-                SupportedModel.GR00T_N1D7,
-                SupportedModel.ABOT_M0,
-            }
+            and (
+                self._is_loongforge_policy
+                or model_type in _REPLAY_WITH_PREVIOUS_LOGPROBS
+            )
         ):
             return {"prev_logprobs": prev_logprobs}
         return {}
@@ -294,21 +280,17 @@ class LoongForgeActorRuntime(metaclass=WorkerMeta):
     def select_previous_logprobs(
         self, output: dict[str, torch.Tensor], prev_logprobs: torch.Tensor
     ) -> torch.Tensor:
-        if self.cfg.actor.model.model_type == "loongforge":
+        if self._is_loongforge_policy:
             previous_logprobs = output.get("prev_logprobs")
             return prev_logprobs if previous_logprobs is None else previous_logprobs
-        if SupportedModel(self.cfg.actor.model.model_type) in {
-            SupportedModel.GR00T,
-            SupportedModel.GR00T_N1D6,
-            SupportedModel.GR00T_N1D7,
-            SupportedModel.ABOT_M0,
-        }:
+        if (
+            SupportedModel(self.cfg.actor.model.model_type)
+            in _REPLAY_WITH_PREVIOUS_LOGPROBS
+        ):
             return output["prev_logprobs"]
         return prev_logprobs
 
     def reshape_recompute_logprob_gap(self, logprob_gap: torch.Tensor) -> torch.Tensor:
-        if self.cfg.actor.model.model_type == "loongforge":
-            return logprob_gap
         model_type = SupportedModel(self.cfg.actor.model.model_type)
         if model_type in {
             SupportedModel.OPENVLA,
@@ -321,7 +303,7 @@ class LoongForgeActorRuntime(metaclass=WorkerMeta):
         return logprob_gap
 
     def get_loss_options(self) -> dict[str, float]:
-        if self.cfg.actor.model.model_type != "loongforge" and SupportedModel(
+        if not self._is_loongforge_policy and SupportedModel(
             self.cfg.actor.model.model_type
         ) not in {
             SupportedModel.GR00T_N1D6,
@@ -335,7 +317,7 @@ class LoongForgeActorRuntime(metaclass=WorkerMeta):
             for name in ("clip_ratio_c", "clip_log_ratio_min", "clip_log_ratio_max")
             if self.cfg.algorithm.get(name) is not None
         }
-        if self.cfg.actor.model.model_type != "loongforge":
+        if not self._is_loongforge_policy:
             options.setdefault("clip_ratio_c", 3.0)
         return options
 

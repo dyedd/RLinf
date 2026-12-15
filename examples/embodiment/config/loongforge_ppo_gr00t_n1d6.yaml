@@ -94,8 +94,7 @@ actor:
   seed: 1234
   enable_offload: true
   model:
-    model_type: loongforge
-    loongforge_model_type: Gr00tN1d6
+    model_type: loongforge_gr00t_n1_6
     model_path: ${oc.env:GR00T_CHECKPOINT}
     precision: bf16
     model_options:

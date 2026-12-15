@@ -68,7 +68,13 @@ def validate_policy_capabilities(model: nn.Module, cfg: DictConfig) -> None:
     policy = get_policy_owner(model)
     loss_type = cfg.algorithm.loss_type
     if isinstance(policy, LoongForgePolicy):
-        capabilities = policy.policy.rl_capabilities
+        capabilities = policy.rl_capabilities
+        if capabilities.chunk_only:
+            for field in ("logprob_type", "reward_type"):
+                if cfg.algorithm.get(field, "chunk_level") != "chunk_level":
+                    raise ValueError(
+                        f"Action projection PPO requires {field}=chunk_level."
+                    )
         if loss_type == "embodied_dagger":
             if not capabilities.supervised:
                 raise ValueError(
@@ -134,13 +140,13 @@ def validate_policy_capabilities(model: nn.Module, cfg: DictConfig) -> None:
     if cfg.actor.get("enable_sft_co_train", False) and isinstance(
         policy, LoongForgePolicy
     ):
-        if not policy.policy.rl_capabilities.supervised:
+        if not policy.rl_capabilities.supervised:
             raise ValueError("SFT co-training requires a policy supervised capability.")
     if loss_type == "embodied_dagger" and cfg.algorithm.get("dagger", {}).get(
         "online_lerobot", {}
     ).get("enabled", False):
         if isinstance(policy, LoongForgePolicy):
-            if not policy.policy.rl_capabilities.lerobot_supervised:
+            if not policy.rl_capabilities.lerobot_supervised:
                 raise ValueError(
                     "Online LeRobot DAgger requires a policy LeRobot supervised capability."
                 )
