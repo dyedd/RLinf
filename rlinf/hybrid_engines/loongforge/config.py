@@ -23,7 +23,7 @@ from dataclasses import asdict, fields
 from math import isfinite
 from typing import TypeAlias, get_args, get_origin
 
-from loongforge.training.torch_args import TrainingArgs
+from loongforge.training.torch_args import TrainingArgs, validate_tensor_wise_args
 from omegaconf import DictConfig, OmegaConf
 from pydantic import JsonValue
 
@@ -222,6 +222,10 @@ def build_training_args(cfg: DictConfig, world_size: int) -> TrainingArgs:
             raise ValueError(
                 f"actor.loongforge_config.{training_name} must be one of {choices}."
             )
+    if overrides.get("cuda_graph_impl") == "local":
+        overrides.setdefault("cuda_graph_scope", "per_microbatch")
+    if overrides.get("use_tensor_wise_optimizer") or overrides.get("async_save"):
+        overrides.setdefault("save_format", "dcp")
     training_args = TrainingArgs(**overrides)
     optimizer_config = cfg.actor.get("optim", {})
     critic_warmup_steps = optimizer_config.get("critic_warmup_steps", 0)
@@ -243,8 +247,50 @@ def build_training_args(cfg: DictConfig, world_size: int) -> TrainingArgs:
         or value_learning_rate <= 0
     ):
         raise ValueError("actor.optim.value_lr must be finite and positive.")
-    if training_args.distributed_strategy not in {"ddp", "fsdp"}:
-        raise ValueError("TorchEngine supports distributed_strategy=ddp or fsdp.")
+    component_updates = cfg.algorithm.loss_type in {"embodied_sac", "rlt_ac", "rlt_td3"}
+    if training_args.distributed_strategy == "deepspeed":
+        if not training_args.deepspeed_config:
+            raise ValueError(
+                "DeepSpeed requires actor.loongforge_config.deepspeed_config."
+            )
+        if optimizer_config.get("use_fp32_master_params", False):
+            raise ValueError("DeepSpeed manages its own master weights.")
+        if component_updates or critic_warmup_steps:
+            raise ValueError(
+                "DeepSpeed requires full-policy updates without critic warmup."
+            )
+        if cfg.actor.get("enable_offload", False):
+            raise ValueError(
+                "Use DeepSpeed offload instead of actor.enable_offload with ZeRO-2."
+            )
+        if training_args.init_on_meta or training_args.async_save:
+            raise ValueError(
+                "DeepSpeed requires eager initialization and synchronous checkpoints."
+            )
+    if training_args.init_on_meta and training_args.distributed_strategy != "fsdp":
+        raise ValueError("init_on_meta requires distributed_strategy=fsdp.")
+    if training_args.optimizer.lower() == "dmuon" and (
+        training_args.init_on_meta or training_args.async_save
+    ):
+        raise ValueError(
+            "DMuon requires materialized weights and synchronous PT checkpoints."
+        )
+    if training_args.use_tensor_wise_optimizer:
+        validate_tensor_wise_args(
+            training_args, str(cfg.actor.model.model_type).removeprefix("loongforge_")
+        )
+        if component_updates:
+            raise ValueError(
+                "TensorWise requires one optimizer for all trainable parameters."
+            )
+    if training_args.optimizer.lower() == "muon" and (
+        training_args.distributed_strategy != "ddp" or training_args.zero_optimizer
+    ):
+        raise ValueError(
+            "Muon requires unsharded parameters with distributed_strategy=ddp."
+        )
+    if training_args.async_save and training_args.save_format != "dcp":
+        raise ValueError("async_save requires save_format=dcp.")
     if training_args.hsdp_shard_size is not None and (
         training_args.hsdp_shard_size <= 0 or world_size % training_args.hsdp_shard_size
     ):
@@ -264,11 +310,7 @@ def build_training_args(cfg: DictConfig, world_size: int) -> TrainingArgs:
         raise ValueError(
             "DMuon critic warmup requires a dedicated parameter-subset gradient protocol."
         )
-    if training_args.optimizer.lower() == "dmuon" and cfg.algorithm.loss_type in {
-        "embodied_sac",
-        "rlt_ac",
-        "rlt_td3",
-    }:
+    if training_args.optimizer.lower() == "dmuon" and component_updates:
         raise ValueError(
             "DMuon component optimizers require a dedicated parameter-subset gradient protocol."
         )

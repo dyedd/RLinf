@@ -56,7 +56,7 @@ class GlobalStepPolicy(Protocol):
 
 class LoongForgeEmbodiedActor(EmbodiedActorMethods, LoongForgeActorRuntime, Worker):
     def get_rollout_state_dict(self) -> dict[str, torch.Tensor]:
-        return self.engine.export_weights(cpu_offload=False, full_state_dict=True)
+        return self.engine.export_weights(cpu_offload=False)
 
     def set_global_step(self, global_step: int) -> None:
         self.version = global_step

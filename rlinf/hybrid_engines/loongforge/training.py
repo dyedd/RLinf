@@ -23,6 +23,7 @@ import logging
 import os
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
+from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 
@@ -33,16 +34,22 @@ from loongforge.engines.torch.engine import (
     ModelResult,
     TorchEngine,
 )
+from loongforge.engines.torch.optimizer.tensor_wise_optimizer.config import (
+    TensorWiseConfig,
+)
+from loongforge.engines.torch.preparation import freeze_modules
 from loongforge.models.embodied.rl_interface import RLRequest
-from omegaconf import DictConfig
+from omegaconf import DictConfig, open_dict
 from torch import nn
 from torch.optim import Optimizer
 from torch.optim.lr_scheduler import LRScheduler
 
-from rlinf.config import SupportedModel
 from rlinf.hybrid_engines.loongforge.config import build_training_args
 from rlinf.hybrid_engines.loongforge.optimizer import build_parameter_groups
+from rlinf.hybrid_engines.weight_syncer.base import WeightSyncer
+from rlinf.hybrid_engines.weight_syncer.patch_syncer import PatchWeightSyncer
 from rlinf.models import get_model
+from rlinf.models.embodiment.base_policy import compile_policy_blocks
 from rlinf.models.embodiment.loongforge.capabilities import (
     get_policy_owner,
     validate_policy_capabilities,
@@ -50,13 +57,7 @@ from rlinf.models.embodiment.loongforge.capabilities import (
 from rlinf.models.embodiment.loongforge.policy import LoongForgePolicy
 from rlinf.scheduler.cluster.cluster import Cluster
 from rlinf.scheduler.worker.worker import Worker, WorkerMeta
-
-_REPLAY_WITH_PREVIOUS_LOGPROBS = {
-    SupportedModel.GR00T,
-    SupportedModel.GR00T_N1D6,
-    SupportedModel.GR00T_N1D7,
-    SupportedModel.ABOT_M0,
-}
+from rlinf.utils.utils import collect_param_names_need_sync
 
 
 def build_role_policy(model_config: DictConfig) -> nn.Module:
@@ -73,7 +74,9 @@ def build_role_policy(model_config: DictConfig) -> nn.Module:
 class LoongForgeActorRuntime(metaclass=WorkerMeta):
     engine: TorchEngine
     cfg: DictConfig
+    replay_with_previous_logprobs: bool
     policy_model: nn.Module
+    weight_syncer: WeightSyncer
     param_names_need_sync: list[str]
     critic_warmup_steps: int
     version: int
@@ -82,31 +85,31 @@ class LoongForgeActorRuntime(metaclass=WorkerMeta):
     def initialize_training_engine(
         self, cfg: DictConfig, world_size: int, rank: int
     ) -> None:
-        from rlinf.hybrid_engines.loongforge.extension import register
-
-        register()
         self.cfg = cfg
         self._logger = Worker.logger
         training_args = build_training_args(cfg, world_size)
         if Worker.torch_platform is not None and Worker.torch_platform.is_available():
-            Worker.torch_platform.set_device(int(os.environ.get("LOCAL_RANK", "0")))
-            device = torch.device(
-                Worker.torch_device_type, int(os.environ.get("LOCAL_RANK", "0"))
-            )
+            local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+            Worker.torch_platform.set_device(local_rank)
+            device = torch.device(Worker.torch_device_type, local_rank)
         else:
             device = torch.device("cpu")
+        tensor_wise_config = None
+        if training_args.use_tensor_wise_optimizer:
+            options = cfg.actor.model.get("model_options", {}).get("tensor_wise", {})
+            tensor_wise_config = TensorWiseConfig(**options)
         self.engine = TorchEngine(
             training_args,
             device=device,
             rank=rank,
             world_size=world_size,
             timeout=Cluster.get_collective_timeout(),
+            tensor_wise_config=tensor_wise_config,
         )
+        self.engine.initialize_runtime()
         self.critic_warmup_steps = int(
             cfg.actor.get("optim", {}).get("critic_warmup_steps", 0) or 0
         )
-        if self.critic_warmup_steps < 0:
-            raise ValueError("actor.optim.critic_warmup_steps must be non-negative.")
         self.param_names_need_sync = []
 
     @property
@@ -138,24 +141,29 @@ class LoongForgeActorRuntime(metaclass=WorkerMeta):
 
     @property
     def is_weight_offloaded(self) -> bool:
-        return (
-            self.engine.model_residency is not None
-            and self.engine.model_residency.offloaded
-        )
+        return self.engine.model_offloaded
 
     @property
     def is_optimizer_offloaded(self) -> bool:
         return self.engine.optimizer_offloaded
 
     def model_provider_func(self) -> nn.Module:
-        model = build_role_policy(self.cfg.actor.model)
-        self._is_loongforge_policy = isinstance(
+        model_config = self.cfg.actor.model
+        if self.engine.training_args.init_on_meta:
+            model_config = deepcopy(model_config)
+            with open_dict(model_config):
+                model_config.device = "cpu"
+                model_config.load_to_device = False
+        model = build_role_policy(model_config)
+        self.replay_with_previous_logprobs = isinstance(
             get_policy_owner(model), LoongForgePolicy
         )
         checkpoint_path = self.cfg.runner.get("ckpt_path")
         if checkpoint_path:
             weights = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
             model.load_state_dict(weights, strict=True)
+        if self.engine.training_args.freeze_modules:
+            freeze_modules(model, self.engine.training_args.freeze_modules)
         return model
 
     def setup_model_and_optimizer(self) -> None:
@@ -168,7 +176,14 @@ class LoongForgeActorRuntime(metaclass=WorkerMeta):
             raise ValueError(
                 "critic_warmup_steps requires trainable value_head parameters."
             )
-        self.param_names_need_sync = list(model.state_dict())
+        if (
+            isinstance(self.weight_syncer, PatchWeightSyncer)
+            and self.weight_syncer.init_sync_enabled
+            and self.weight_syncer.init_sync_prefixes is None
+        ):
+            self.param_names_need_sync = collect_param_names_need_sync(model)
+        else:
+            self.param_names_need_sync = list(model.state_dict())
         self.policy_model = model
         self.engine.setup(
             model,
@@ -184,7 +199,10 @@ class LoongForgeActorRuntime(metaclass=WorkerMeta):
         return get_policy_owner(self.policy_model)
 
     def compile_training_models(self) -> None:
-        self.engine.compile_model(self.model)
+        if self.engine.training_args.cuda_graph_impl != "none":
+            return
+        if not compile_policy_blocks(self.get_policy_model()):
+            self.engine.compile_model(self.model)
 
     def forward_model(
         self,
@@ -193,9 +211,8 @@ class LoongForgeActorRuntime(metaclass=WorkerMeta):
         model: nn.Module | None = None,
     ) -> ModelResult:
         if model is not None and model is not self.model:
-            prepared_model = self.engine.prepare_inference_model(model)
-            with self.engine.inference_context(prepared_model):
-                return self.engine.forward(arguments, model=prepared_model)
+            with self.engine.inference_context(model) as resident_model:
+                return self.engine.forward(arguments, model=resident_model)
         return self.engine.forward(arguments, model=model)
 
     def forward_context(self) -> AbstractContextManager[None]:
@@ -210,116 +227,35 @@ class LoongForgeActorRuntime(metaclass=WorkerMeta):
         self.engine.backward(loss)
 
     def optimizer_step(self) -> tuple[float, list[float]]:
-        warming_up_critic = self.optimizer_steps < self.critic_warmup_steps
-        actor_learning_rates: list[tuple[dict[str, ModelArgument], float]] = []
-        if warming_up_critic:
-            for parameter_group in self.optimizer.param_groups:
-                if parameter_group["name"] == "actor":
-                    actor_learning_rates.append(
-                        (parameter_group, parameter_group["lr"])
-                    )
-                    parameter_group["lr"] = 0.0
-                    if self.engine.training_args.optimizer.lower() != "dmuon":
-                        for parameter in parameter_group["params"]:
-                            parameter.grad = None
-        try:
-            gradient_norm, learning_rates = self.engine.optimizer_step()
-        finally:
-            for parameter_group, learning_rate in actor_learning_rates:
-                parameter_group["lr"] = learning_rate
-        if warming_up_critic:
-            learning_rates = [0.0 for _ in self.optimizer.param_groups]
-            if self.optimizer_steps >= self.critic_warmup_steps:
-                self.engine.optimizer = self.engine.build_optimizer(
-                    self.model,
-                    param_groups=build_parameter_groups(
-                        self.policy_model, self.cfg, self.engine.training_args
-                    ),
-                    use_fp32_master_weights=self.cfg.actor.get("optim", {}).get(
-                        "use_fp32_master_params", False
-                    ),
-                )
-                self.engine.scheduler = self.engine.build_scheduler(self.optimizer)
-                self.critic_warmup_steps = 0
-        return gradient_norm, learning_rates
+        if self.optimizer_steps >= self.critic_warmup_steps:
+            return self.engine.optimizer_step()
+
+        gradient_norm, learning_rates = self.engine.optimizer_step(
+            active_group="critic"
+        )
+        if self.optimizer_steps >= self.critic_warmup_steps:
+            self.engine.reset_optimizer(
+                param_groups=build_parameter_groups(
+                    self.policy_model, self.cfg, self.engine.training_args
+                ),
+                use_fp32_master_weights=self.cfg.actor.optim.get(
+                    "use_fp32_master_params", False
+                ),
+            )
+            self.critic_warmup_steps = 0
+        return gradient_norm, [0.0] * len(learning_rates)
 
     def build_optimizer_step_metrics(
         self, grad_norm: float, lr_list: list[float]
     ) -> dict[str, float]:
-        metrics = {"actor/grad_norm": grad_norm, "actor/lr": lr_list[0]}
-        if len(lr_list) > 1:
-            metrics["critic/lr"] = lr_list[1]
+        metrics = {"actor/grad_norm": grad_norm}
+        for group, rate in zip(self.optimizer.param_groups, lr_list):
+            role = group.get("semantic_group_name", group.get("name", "actor"))
+            metrics.setdefault(f"{role}/lr", rate)
         return metrics
 
     def step_scheduler(self) -> None:
         self.engine.scheduler_step()
-
-    def get_forward_kwargs(
-        self, prev_logprobs: torch.Tensor | None = None, *, recompute: bool = False
-    ) -> dict[str, torch.Tensor | float | int]:
-        model_type = SupportedModel(self.cfg.actor.model.model_type)
-        if model_type in {SupportedModel.OPENVLA, SupportedModel.OPENVLA_OFT} or (
-            model_type == SupportedModel.PI0_FAST and not recompute
-        ):
-            sampling = self.cfg.rollout.sampling_params
-            temperature = sampling.temperature_train
-            if model_type == SupportedModel.PI0_FAST and not sampling.do_sample:
-                temperature = 1.0
-            return {"temperature": temperature, "top_k": sampling.top_k}
-        if (
-            not recompute
-            and prev_logprobs is not None
-            and (
-                self._is_loongforge_policy
-                or model_type in _REPLAY_WITH_PREVIOUS_LOGPROBS
-            )
-        ):
-            return {"prev_logprobs": prev_logprobs}
-        return {}
-
-    def select_previous_logprobs(
-        self, output: dict[str, torch.Tensor], prev_logprobs: torch.Tensor
-    ) -> torch.Tensor:
-        if self._is_loongforge_policy:
-            previous_logprobs = output.get("prev_logprobs")
-            return prev_logprobs if previous_logprobs is None else previous_logprobs
-        if (
-            SupportedModel(self.cfg.actor.model.model_type)
-            in _REPLAY_WITH_PREVIOUS_LOGPROBS
-        ):
-            return output["prev_logprobs"]
-        return prev_logprobs
-
-    def reshape_recompute_logprob_gap(self, logprob_gap: torch.Tensor) -> torch.Tensor:
-        model_type = SupportedModel(self.cfg.actor.model.model_type)
-        if model_type in {
-            SupportedModel.OPENVLA,
-            SupportedModel.OPENVLA_OFT,
-            SupportedModel.LINGBOTVLAV2,
-        }:
-            return logprob_gap.reshape(
-                *logprob_gap.shape[:-1], -1, self.cfg.actor.model.action_dim
-            )
-        return logprob_gap
-
-    def get_loss_options(self) -> dict[str, float]:
-        if not self._is_loongforge_policy and SupportedModel(
-            self.cfg.actor.model.model_type
-        ) not in {
-            SupportedModel.GR00T_N1D6,
-            SupportedModel.GR00T_N1D7,
-            SupportedModel.PI0_FAST,
-            SupportedModel.LINGBOTVLAV2,
-        }:
-            return {}
-        options = {
-            name: self.cfg.algorithm[name]
-            for name in ("clip_ratio_c", "clip_log_ratio_min", "clip_log_ratio_max")
-            if self.cfg.algorithm.get(name) is not None
-        }
-        if not self._is_loongforge_policy:
-            options.setdefault("clip_ratio_c", 3.0)
-        return options
 
     def get_model_state_dict(
         self, cpu_offload: bool, full_state_dict: bool
@@ -394,13 +330,18 @@ class LoongForgeActorRuntime(metaclass=WorkerMeta):
                 self.offload_optimizer()
 
     def save_checkpoint(self, save_path: str, step: int = 0) -> None:
+        args = self.engine.training_args
+        if args.use_lora and args.save_training_state:
+            # Resume also needs the value head and any other trainable policy parameters.
+            args = replace(args, use_lora=False)
         with self.checkpoint_context():
             self.engine.save_checkpoint(
                 Path(save_path),
                 step=step,
-                training_args=replace(
-                    self.engine.training_args, save_training_state=True, use_lora=False
-                ),
+                training_args=args,
+                wait=not args.async_save
+                or step >= self.cfg.runner.get("max_epochs", 0)
+                or step == self.cfg.runner.get("max_steps"),
                 extra_state={
                     "actor_version": self.version,
                     "algorithm_state": self.get_algorithm_checkpoint_state(),

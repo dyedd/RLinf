@@ -108,16 +108,14 @@ class LoongForgeNFTLifecycle(metaclass=WorkerMeta):
                 if self.reference_model is None:
                     policy = build_role_policy(self.cfg.actor.reference_model)
                     get_policy_owner(policy).prepare_nft_reference_model()
-                    policy.eval()
-                    policy.requires_grad_(False)
                     self.reference_model = self.engine.prepare_inference_model(policy)
                 reference_model = self.reference_model
-            with self.engine.inference_context(reference_model):
+            with self.engine.inference_context(reference_model) as resident_model:
                 if tau < 1.0:
                     self.engine.load_weights(
-                        self.rollout_model_state_dict, model=reference_model
+                        self.rollout_model_state_dict, model=resident_model
                     )
-                yield self.model if tau >= 1.0 else reference_model
+                yield resident_model
         finally:
             if restore_training_model:
                 self.load_param_and_grad(self.device)

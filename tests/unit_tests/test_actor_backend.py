@@ -846,6 +846,51 @@ def test_native_sac_step_preserves_clipping_scheduler_and_gradients(
     assert actor.entropy_temp.base_alpha.grad is not None
 
 
+@pytest.mark.parametrize("compile_actor", [False, True])
+@pytest.mark.parametrize("compile_rollout", [False, True])
+def test_policy_block_compilation_is_local_to_each_role(
+    compile_actor: bool, compile_rollout: bool
+) -> None:
+    class ActionBlock(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.bias: nn.Parameter = nn.Parameter(torch.zeros(()))
+
+        def forward(self, state: torch.Tensor) -> torch.Tensor:
+            return state + self.bias + int(torch.compiler.is_compiling())
+
+    class BlockPolicy(PredictionPolicy):
+        compile_block_types: tuple[type[nn.Module], ...] = (ActionBlock,)
+
+        def __init__(self) -> None:
+            super().__init__(2.0)
+            self.block: ActionBlock = ActionBlock()
+
+        def default_forward(self, state: torch.Tensor) -> torch.Tensor:
+            return self.block(state) * self.scale
+
+    actor = EmbodiedFSDPActor.__new__(EmbodiedFSDPActor)
+    actor.model = BlockPolicy()
+    rollout = deepcopy(actor.model).eval()
+    parameter = actor.model.block.bias
+    keys = set(actor.model.state_dict())
+    if compile_actor:
+        actor.compile_training_models()
+    if compile_rollout:
+        rollout.enable_torch_compile(mode="default")
+
+    assert actor.model.block.bias is parameter
+    assert set(actor.model.state_dict()) == keys
+    rollout.load_state_dict(actor.model.state_dict(), strict=True)
+    state = torch.ones(2)
+    output = actor.model.default_forward(state)
+    output.sum().backward()
+    torch.testing.assert_close(output, (state + int(compile_actor)) * 2)
+    torch.testing.assert_close(parameter.grad, torch.tensor(4.0))
+    actions, _ = rollout.predict_action_batch({"state": state})
+    torch.testing.assert_close(actions, (state + int(compile_rollout)) * 2)
+
+
 @pytest.mark.parametrize("actor_class", [EmbodiedFSDPActor, EmbodiedSACFSDPPolicy])
 def test_native_compile_preserves_default_mode_and_parameter_identity(
     actor_class: type[EmbodiedFSDPActor], monkeypatch: pytest.MonkeyPatch

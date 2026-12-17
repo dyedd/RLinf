@@ -333,8 +333,7 @@ class AsyncPPOMethods(metaclass=WorkerMeta):
                 for mb_idx, (env_name, data) in enumerate(micro_batch_iter):
                     micro_batch_rows = data["prev_logprobs"].shape[0]
                     data = put_tensor_device(
-                        data,
-                        self.device,
+                        data, Worker.torch_platform.current_device()
                     )
                     with self.before_micro_batch(
                         self.model,
@@ -412,7 +411,7 @@ class AsyncPPOMethods(metaclass=WorkerMeta):
 
                         loss, metrics_data = policy_loss(**loss_kwargs)
 
-                        entropy_loss = torch.tensor(0.0, device=self.device)
+                        entropy_loss = torch.tensor(0.0, device=loss.device)
                         if (
                             self.cfg.algorithm.entropy_bonus > 0
                             and not loss_kwargs["critic_warmup"]
@@ -437,7 +436,8 @@ class AsyncPPOMethods(metaclass=WorkerMeta):
                         metrics_data["actor/total_loss"] = float(loss.detach().item())
                         append_to_dict(metrics, metrics_data)
 
-                self.torch_platform.empty_cache()
+                if Worker.torch_device_type != "cpu":
+                    Worker.torch_platform.empty_cache()
 
                 grad_norm, lr_list = self.optimizer_step()
                 extra_metrics = self.build_optimizer_step_metrics(grad_norm, lr_list)
@@ -467,7 +467,7 @@ class AsyncPPOMethods(metaclass=WorkerMeta):
 class AsyncPPOEmbodiedFSDPActor(AsyncPPOMethods, EmbodiedFSDPActor):
     def get_forward_kwargs(
         self, prev_logprobs: torch.Tensor | None = None, *, recompute: bool = False
-    ) -> dict[str, torch.Tensor | float | int | None]:
+    ) -> dict[str, torch.Tensor | float | int | str | None]:
         """Return native async PPO replay or recomputation options."""
         if recompute:
             return EmbodiedFSDPActor.get_forward_kwargs(self, recompute=True)
@@ -489,7 +489,7 @@ class AsyncPPOEmbodiedFSDPActor(AsyncPPOMethods, EmbodiedFSDPActor):
         return model_kwargs
 
     def select_previous_logprobs(
-        self, output: dict[str, torch.Tensor], old_logprobs: torch.Tensor
+        self, output: dict[str, torch.Tensor], prev_logprobs: torch.Tensor
     ) -> torch.Tensor:
         """Select the native async PPO old density."""
         if SupportedModel(self.cfg.actor.model.model_type) in [
@@ -498,4 +498,4 @@ class AsyncPPOEmbodiedFSDPActor(AsyncPPOMethods, EmbodiedFSDPActor):
         ]:
             return output["prev_logprobs"]
 
-        return old_logprobs
+        return prev_logprobs

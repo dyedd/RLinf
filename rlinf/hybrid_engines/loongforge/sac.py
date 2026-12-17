@@ -26,11 +26,9 @@ from typing import Literal
 import torch
 from loongforge.engines.torch.engine import (
     CheckpointValue,
-    ModelArgument,
-    ModelResult,
     OptimizerParamGroup,
 )
-from loongforge.models.embodied.rl_interface import RLRequest
+from loongforge.engines.torch.optimizer.lr_scheduler import build_param_groups
 from loongforge.training.torch_args import TrainingArgs
 from omegaconf import DictConfig
 from torch import nn
@@ -132,15 +130,18 @@ class LoongForgeSACLifecycle(metaclass=WorkerMeta):
         )
         critic_training_args = replace(self.engine.training_args, **critic_overrides)
         self.critic_training_args = critic_training_args
-        critic_groups: list[OptimizerParamGroup] = [
-            {
-                "params": [
-                    policy.get_parameter(name) for name in critic_parameter_names
-                ],
-                "name": "critic",
-                "lr": critic_training_args.lr_base,
-            }
-        ]
+        critic_parameters = {
+            policy.get_parameter(name) for name in critic_parameter_names
+        }
+        critic_groups: list[OptimizerParamGroup] = []
+        for group in build_param_groups(policy, critic_training_args):
+            parameters = [
+                parameter
+                for parameter in group["params"]
+                if parameter in critic_parameters
+            ]
+            if parameters:
+                critic_groups.append({**group, "params": parameters, "name": "critic"})
         self.qf_optimizer = self.engine.build_optimizer(
             self.model,
             training_args=critic_training_args,
@@ -191,8 +192,6 @@ class LoongForgeSACLifecycle(metaclass=WorkerMeta):
         self.target_model_initialized = False
         if initialize_target:
             target_policy = build_role_policy(self.cfg.actor.reference_model)
-            target_policy.eval()
-            target_policy.requires_grad_(False)
             self.target_model = self.engine.prepare_inference_model(target_policy)
             self.target_model_initialized = True
 
@@ -213,17 +212,6 @@ class LoongForgeSACLifecycle(metaclass=WorkerMeta):
     def compile_training_models(self) -> None:
         super().compile_training_models()
         self.target_model = self.engine.compile_model(self.target_model)
-
-    def forward_model(
-        self,
-        arguments: dict[str, ModelArgument | RLRequest],
-        *,
-        model: nn.Module | None = None,
-    ) -> ModelResult:
-        if model is not None and model is not self.model:
-            with self.engine.inference_context(model):
-                return self.engine.forward(arguments, model=model)
-        return self.engine.forward(arguments)
 
     def sac_optimizer_step(self, component: SACComponent) -> torch.Tensor:
         if component == "actor":
@@ -253,13 +241,14 @@ class LoongForgeSACLifecycle(metaclass=WorkerMeta):
         return torch.tensor(norm, device=self.device)
 
     def _init_target_shadow(self) -> None:
+        parameter_names = {name for name, _ in self.policy_model.named_parameters()}
         with self.engine.inference_context(self.target_model):
             self.target_shadow = {
                 name: tensor.detach().float().clone()
                 for name, tensor in self.engine.export_weights(
                     cpu_offload=False, full_state_dict=True, model=self.target_model
                 ).items()
-                if name in dict(self.policy_model.named_parameters())
+                if name in parameter_names
             }
 
     def soft_update_target_model(self, tau: float | None = None) -> None:

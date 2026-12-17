@@ -23,6 +23,7 @@ from math import isfinite
 from typing import Protocol, runtime_checkable
 
 from loongforge.engines.torch.engine import OptimizerParamGroup
+from loongforge.engines.torch.optimizer.lr_scheduler import build_param_groups
 from loongforge.training.torch_args import TrainingArgs
 from omegaconf import DictConfig
 from torch import nn
@@ -49,48 +50,38 @@ def build_parameter_groups(
     learning_rate_multipliers = (
         model.lr_multipliers if isinstance(model, LearningRateMultipliers) else {}
     )
-    grouped_parameters: dict[float, list[nn.Parameter]] = {}
-    value_parameters: list[nn.Parameter] = []
-    for parameter_name, parameter in model.named_parameters():
-        if not parameter.requires_grad:
-            continue
-        if "value_head" in parameter_name:
-            value_parameters.append(parameter)
-            continue
-        multiplier = 1.0
-        for pattern, configured_multiplier in learning_rate_multipliers.items():
-            if pattern in parameter_name:
-                if not isfinite(configured_multiplier) or configured_multiplier <= 0:
+
+    def fallback_lr(name: str) -> float:
+        if "value_head" in name:
+            return float(value_learning_rate)
+        for pattern, multiplier in learning_rate_multipliers.items():
+            if pattern in name:
+                if not isfinite(multiplier) or multiplier <= 0:
                     raise ValueError(
                         f"Expected positive finite lr multiplier for {pattern!r}."
                     )
-                multiplier = float(configured_multiplier)
-                break
-        grouped_parameters.setdefault(training_args.lr_base * multiplier, []).append(
-            parameter
-        )
-    parameter_groups: list[OptimizerParamGroup] = [
+                return training_args.lr_base * multiplier
+        return training_args.lr_base
+
+    names = {parameter: name for name, parameter in model.named_parameters()}
+    grouped_parameters: dict[tuple[str, float, float], list[nn.Parameter]] = {}
+    for group in build_param_groups(model, training_args, fallback_lr=fallback_lr):
+        decay = group.get("weight_decay", training_args.weight_decay)
+        for parameter in group["params"]:
+            role = "critic" if "value_head" in names[parameter] else "actor"
+            grouped_parameters.setdefault((role, group["lr"], decay), []).append(
+                parameter
+            )
+    if not grouped_parameters:
+        raise ValueError("The actor policy has no trainable parameters.")
+    return [
         {
             "params": parameters,
-            "lr": learning_rate,
+            "lr": rate,
             "betas": (training_args.adam_beta1, training_args.adam_beta2),
-            "weight_decay": training_args.weight_decay,
+            "weight_decay": decay,
             "eps": training_args.adam_eps,
-            "name": "actor",
+            "name": role,
         }
-        for learning_rate, parameters in sorted(grouped_parameters.items())
+        for (role, rate, decay), parameters in sorted(grouped_parameters.items())
     ]
-    if value_parameters:
-        parameter_groups.append(
-            {
-                "params": value_parameters,
-                "lr": float(value_learning_rate),
-                "betas": (training_args.adam_beta1, training_args.adam_beta2),
-                "weight_decay": training_args.weight_decay,
-                "eps": training_args.adam_eps,
-                "name": "critic",
-            }
-        )
-    if not parameter_groups:
-        raise ValueError("The actor policy has no trainable parameters.")
-    return parameter_groups

@@ -90,6 +90,8 @@ class BasePolicy(ABC):
         configured env and pass ``env_name`` automatically.
     """
 
+    compile_block_types: tuple[type[torch.nn.Module], ...] = ()
+
     def forward(self, forward_type=ForwardType.DEFAULT, **kwargs):
         if forward_type == ForwardType.DEFAULT:
             return self.default_forward(**kwargs)
@@ -171,10 +173,14 @@ class BasePolicy(ABC):
     def enable_torch_compile(
         self,
         mode: str = "max-autotune-no-cudagraphs",
-    ):
-        raise NotImplementedError(
-            "torch compile is not supported for current policy, please set `enable_torch_compile=False` for now"
-        )
+    ) -> None:
+        """Compile policy-selected blocks without replacing the FSDP modules."""
+        if not isinstance(self, torch.nn.Module) or not compile_policy_blocks(
+            self, mode=mode
+        ):
+            raise NotImplementedError(
+                "torch compile is not supported for current policy, please set `enable_torch_compile=False` for now"
+            )
 
     def capture_cuda_graph(self, train_batch_size: int, eval_batch_size: int):
         raise NotImplementedError(
@@ -193,3 +199,23 @@ class BasePolicy(ABC):
         return (
             hasattr(self, "cuda_graph_manager") and self.cuda_graph_manager is not None
         )
+
+
+def compile_policy_blocks(policy: torch.nn.Module, *, mode: str = "default") -> bool:
+    """Compile selected forwards in place, returning False for whole-model policies."""
+    if not isinstance(policy, BasePolicy) or not policy.compile_block_types:
+        return False
+    blocks = [
+        module
+        for module in policy.modules()
+        if isinstance(module, policy.compile_block_types)
+    ]
+    if not blocks:
+        raise ValueError(f"No matching blocks to compile in {type(policy).__name__}.")
+    # A shared forward can specialize per block and per train/eval batch shape.
+    torch._dynamo.config.cache_size_limit = max(
+        torch._dynamo.config.cache_size_limit, 2 * len(blocks)
+    )
+    for block in blocks:
+        block.forward = torch.compile(block.forward, mode=mode, dynamic=False)
+    return True

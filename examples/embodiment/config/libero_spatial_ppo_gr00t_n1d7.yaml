@@ -104,6 +104,8 @@ env:
 
 rollout:
   group_name: "RolloutGroup"
+  enable_torch_compile: False
+  torch_compile_mode: default
   rollout_backend: "huggingface"
   enable_offload: True
   pipeline_stage_num: 1
@@ -115,6 +117,7 @@ rollout:
 
 actor:
   group_name: "ActorGroup"
+  compile_model: False
   training_backend: "fsdp"
   micro_batch_size: 2
   global_batch_size: 32

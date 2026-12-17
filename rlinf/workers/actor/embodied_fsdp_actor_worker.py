@@ -44,6 +44,7 @@ from rlinf.models.embodiment.base_policy import (
     ForwardArgument,
     ForwardResult,
     ForwardType,
+    compile_policy_blocks,
 )
 from rlinf.scheduler import Channel, Cluster, Worker
 from rlinf.scheduler.worker.worker import WorkerMeta
@@ -80,6 +81,13 @@ from rlinf.utils.utils import (
     masked_mean,
 )
 
+_REPLAY_WITH_PREVIOUS_LOGPROBS = {
+    SupportedModel.GR00T,
+    SupportedModel.GR00T_N1D6,
+    SupportedModel.GR00T_N1D7,
+    SupportedModel.ABOT_M0,
+}
+
 
 def _reshape_recompute_logprob_gap(
     logprob_gap: torch.Tensor, cfg: DictConfig
@@ -101,6 +109,46 @@ def _reshape_recompute_logprob_gap(
 
 
 class EmbodiedActorMethods(metaclass=WorkerMeta):
+    replay_with_previous_logprobs: bool = False
+
+    def reshape_recompute_logprob_gap(self, logprob_gap: torch.Tensor) -> torch.Tensor:
+        """Restore action dimensions for logprob diagnostics."""
+        return _reshape_recompute_logprob_gap(logprob_gap, self.cfg)
+
+    def get_forward_kwargs(
+        self, prev_logprobs: torch.Tensor | None = None, *, recompute: bool = False
+    ) -> dict[str, torch.Tensor | float | int | str | None]:
+        """Return the policy's replay or logprob-recomputation inputs."""
+        model_type = SupportedModel(self.cfg.actor.model.model_type)
+        if model_type in {SupportedModel.OPENVLA, SupportedModel.OPENVLA_OFT} or (
+            model_type == SupportedModel.PI0_FAST and not recompute
+        ):
+            sampling = self.cfg.rollout.sampling_params
+            temperature = sampling.temperature_train
+            if model_type == SupportedModel.PI0_FAST and not sampling.do_sample:
+                temperature = 1.0
+            return {"temperature": temperature, "top_k": sampling.top_k}
+        if not recompute and (
+            self.replay_with_previous_logprobs
+            or model_type in _REPLAY_WITH_PREVIOUS_LOGPROBS
+        ):
+            return {"prev_logprobs": prev_logprobs}
+        return {}
+
+    def select_previous_logprobs(
+        self, output: dict[str, torch.Tensor], prev_logprobs: torch.Tensor
+    ) -> torch.Tensor:
+        """Use the replayed old density when supplied by the policy."""
+        if self.replay_with_previous_logprobs:
+            previous = output.get("prev_logprobs")
+            return prev_logprobs if previous is None else previous
+        if (
+            SupportedModel(self.cfg.actor.model.model_type)
+            in _REPLAY_WITH_PREVIOUS_LOGPROBS
+        ):
+            return output["prev_logprobs"]
+        return prev_logprobs
+
     def __init__(self, cfg: DictConfig) -> None:
         Worker.__init__(self)
         self.initialize_training_engine(cfg, self._world_size, self._rank)
@@ -194,6 +242,8 @@ class EmbodiedActorMethods(metaclass=WorkerMeta):
         if needed, offload model parameters and optimizer states to CPU.
         """
         self.setup_model_and_optimizer()
+        if self.cfg.actor.get("compile_model", False):
+            self.compile_training_models()
 
         if self.enable_offload:
             self.offload_param_and_grad()
@@ -1162,7 +1212,8 @@ class EmbodiedFSDPActor(EmbodiedActorMethods, FSDPModelManager, Worker):
 
     def compile_training_models(self) -> None:
         """Compile the native actor's training policy."""
-        self.model = torch.compile(self.model, mode="default")
+        if not compile_policy_blocks(self.get_policy_model()):
+            self.model = torch.compile(self.model, mode="default")
 
     def step_scheduler(self) -> None:
         """Advance the native scheduler at the algorithm's update boundary."""
@@ -1179,84 +1230,6 @@ class EmbodiedFSDPActor(EmbodiedActorMethods, FSDPModelManager, Worker):
     def get_policy_model(self) -> nn.Module:
         """Return the policy that owns model-specific training hooks."""
         return self.model
-
-    def reshape_recompute_logprob_gap(self, logprob_gap: torch.Tensor) -> torch.Tensor:
-        """Return native action dimensions for logprob diagnostics."""
-        return _reshape_recompute_logprob_gap(logprob_gap, self.cfg)
-
-    def get_forward_kwargs(
-        self, prev_logprobs: torch.Tensor | None = None, *, recompute: bool = False
-    ) -> dict[str, torch.Tensor | float | int | None]:
-        """Return native replay or logprob-recomputation options."""
-        if recompute:
-            if SupportedModel(self.cfg.actor.model.model_type) in [
-                SupportedModel.OPENVLA,
-                SupportedModel.OPENVLA_OFT,
-            ]:
-                return {
-                    "temperature": self.cfg.rollout.sampling_params.temperature_train,
-                    "top_k": self.cfg.rollout.sampling_params.top_k,
-                }
-            return {}
-        kwargs: dict[str, torch.Tensor | float | int | None] = {}
-        if SupportedModel(self.cfg.actor.model.model_type) in [
-            SupportedModel.OPENVLA,
-            SupportedModel.OPENVLA_OFT,
-            SupportedModel.PI0_FAST,
-        ]:
-            temperature = self.cfg.rollout.sampling_params.temperature_train
-            if (
-                SupportedModel(self.cfg.actor.model.model_type)
-                == SupportedModel.PI0_FAST
-                and not self.cfg.rollout.sampling_params.do_sample
-            ):
-                temperature = 1.0
-            kwargs["temperature"] = temperature
-            kwargs["top_k"] = self.cfg.rollout.sampling_params.top_k
-        elif SupportedModel(self.cfg.actor.model.model_type) in [
-            SupportedModel.GR00T,
-            SupportedModel.GR00T_N1D6,
-            SupportedModel.GR00T_N1D7,
-            SupportedModel.ABOT_M0,
-        ]:
-            kwargs["prev_logprobs"] = prev_logprobs
-
-        return kwargs
-
-    def select_previous_logprobs(
-        self, output: dict[str, torch.Tensor], prev_logprobs: torch.Tensor
-    ) -> torch.Tensor:
-        """Select the native old density used by the policy objective."""
-        if SupportedModel(self.cfg.actor.model.model_type) in [
-            SupportedModel.GR00T,
-            SupportedModel.GR00T_N1D6,
-            SupportedModel.GR00T_N1D7,
-            SupportedModel.ABOT_M0,
-        ]:
-            return output["prev_logprobs"]
-
-        return prev_logprobs
-
-    def get_loss_options(self) -> dict[str, float]:
-        """Return native model-specific clipping options."""
-        loss_kwargs: dict[str, float] = {}
-        if SupportedModel(self.cfg.actor.model.model_type) in [
-            SupportedModel.GR00T_N1D6,
-            SupportedModel.GR00T_N1D7,
-            SupportedModel.PI0_FAST,
-            SupportedModel.LINGBOTVLAV2,
-        ]:
-            loss_kwargs["clip_ratio_c"] = self.cfg.algorithm.get("clip_ratio_c", 3.0)
-            if self.cfg.algorithm.get("clip_log_ratio_min") is not None:
-                loss_kwargs["clip_log_ratio_min"] = (
-                    self.cfg.algorithm.clip_log_ratio_min
-                )
-            if self.cfg.algorithm.get("clip_log_ratio_max") is not None:
-                loss_kwargs["clip_log_ratio_max"] = (
-                    self.cfg.algorithm.clip_log_ratio_max
-                )
-
-        return loss_kwargs
 
     def model_provider_func(self) -> nn.Module:
         model = get_model(self.cfg.actor.model)

@@ -25,6 +25,7 @@ from gr00t.configs.model.gr00t_n1d7 import Gr00tN1d7Config
 from gr00t.data.embodiment_tags import EmbodimentTag
 from gr00t.model.gr00t_n1d7.gr00t_n1d7 import Gr00tN1d7, Gr00tN1d7ActionHead
 from gr00t.model.gr00t_n1d7.processing_gr00t_n1d7 import Gr00tN1d7Processor
+from gr00t.model.modules.dit import BasicTransformerBlock
 from torch.distributions import Normal
 from transformers import Qwen3VLForConditionalGeneration, Qwen3VLProcessor
 from transformers.feature_extraction_utils import BatchFeature
@@ -744,6 +745,8 @@ class FlowMatchingActionHeadForRLActionPrediction(Gr00tN1d7ActionHead):
 
 class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
     """GR00T N1.7 model for reinforcement-learning action prediction."""
+
+    compile_block_types: tuple[type[torch.nn.Module], ...] = (BasicTransformerBlock,)
 
     _no_split_modules = [
         "Qwen3VLTextDecoderLayer",
