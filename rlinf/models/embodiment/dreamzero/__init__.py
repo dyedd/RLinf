@@ -12,24 +12,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from __future__ import annotations
+
 import json
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
-from groot.vla.data.transform import ComposedModalityTransform
 from omegaconf import DictConfig, OmegaConf
 from safetensors.torch import load_file
 
-from rlinf.data.datasets.dreamzero.data_transforms import (
-    build_dreamzero_composed_transform,
-    load_dreamzero_dataset_metadata,
-)
-from rlinf.models.embodiment.dreamzero.dreamzero_config import DreamZeroConfig
-from rlinf.models.embodiment.dreamzero.dreamzero_policy import DreamZeroPolicy
-from rlinf.models.embodiment.dreamzero.patch.npu_patches import apply_npu_patches
 from rlinf.scheduler import AcceleratorType, Worker
 from rlinf.utils.logging import get_logger
+
+if TYPE_CHECKING:
+    from rlinf.models.embodiment.dreamzero.dreamzero_policy import DreamZeroPolicy
 
 
 def _configure_torch_dynamo_for_dreamzero_inference() -> None:
@@ -56,7 +54,7 @@ def _configure_torch_dynamo_for_dreamzero_inference() -> None:
         )
 
 
-def _promote_scalar_params_to_1d(model):
+def _promote_scalar_params_to_1d(model: nn.Module) -> None:
     """FSDP does not support 0-d parameters, so we promote scalar Parameters to shape=[1]."""
     scalar_param_names = [name for name, p in model.named_parameters() if p.ndim == 0]
     for full_name in scalar_param_names:
@@ -75,12 +73,38 @@ def _promote_scalar_params_to_1d(model):
         setattr(module, param_name, new_p)
 
 
-def get_model(cfg: DictConfig, torch_dtype=None):
+def get_model(
+    cfg: DictConfig, torch_dtype: torch.dtype | None = None
+) -> DreamZeroPolicy:
     """Load DreamZero policy from checkpoint."""
+    from groot.vla.data.transform import ComposedModalityTransform
 
+    from rlinf.data.datasets.dreamzero.data_transforms import (
+        build_dreamzero_composed_transform,
+        load_dreamzero_dataset_metadata,
+    )
+    from rlinf.models.embodiment.dreamzero.dreamzero_policy import (
+        DreamZeroConfig,
+        DreamZeroPolicy,
+    )
+    from rlinf.models.embodiment.dreamzero.patch.npu_patches import apply_npu_patches
+    from rlinf.models.embodiment.dreamzero.patch.wan_causal_model_forward_blocks import (
+        wrap_causal_wan_block_forward,
+    )
+    from rlinf.models.embodiment.dreamzero.patch.wan_policy_head_init import (
+        wrap_wan_policy_head_init,
+    )
     from rlinf.utils.patcher import Patcher
 
-    _configure_torch_dynamo_for_dreamzero_inference()
+    is_rl_mode = bool(
+        cfg.get("rl_head_config", None) or cfg.get("add_value_head", False)
+    )
+    compile_tf_attention = cfg.get("compile_tf_attention", None)
+    if compile_tf_attention is None:
+        compile_tf_attention = not is_rl_mode
+
+    if not is_rl_mode:
+        _configure_torch_dynamo_for_dreamzero_inference()
 
     Patcher.clear()
     Patcher.add_patch(
@@ -95,8 +119,12 @@ def get_model(cfg: DictConfig, torch_dtype=None):
         "groot.vla.model.dreamzero.modules.wan_video_vae.WanVideoVAEStateDictConverter",
         "rlinf.models.embodiment.dreamzero.patch.wan_video_vae.WanVideoVAEStateDictConverter",
     )
+    Patcher.add_wrapper(
+        "groot.vla.model.dreamzero.action_head.wan_flow_matching_action_tf.WANPolicyHead.__init__",
+        wrap_wan_policy_head_init,
+    )
     _dit_chunk = "groot.vla.model.dreamzero.modules.wan_video_dit_action_casual_chunk"
-    if Worker.accelerator_type != AcceleratorType.NPU:
+    if compile_tf_attention and Worker.accelerator_type != AcceleratorType.NPU:
         for method in (
             "_process_clean_image_only",
             "_process_state_blocks",
@@ -107,9 +135,21 @@ def get_model(cfg: DictConfig, torch_dtype=None):
                 f"{_dit_chunk}.CausalWanSelfAttention.{method}",
                 torch.compile(mode="reduce-overhead"),
             )
+    Patcher.add_wrapper(
+        f"{_dit_chunk}.CausalWanAttentionBlock.forward",
+        wrap_causal_wan_block_forward,
+    )
     Patcher.add_patch(
         f"{_dit_chunk}.CausalWanModel._forward_train",
         "rlinf.models.embodiment.dreamzero.patch.wan_causal_model_forward_train._forward_train",
+    )
+    Patcher.add_patch(
+        f"{_dit_chunk}.CausalWanModel._forward_blocks",
+        "rlinf.models.embodiment.dreamzero.patch.wan_causal_model_forward_blocks._forward_blocks",
+    )
+    Patcher.add_patch(
+        f"{_dit_chunk}.CausalWanModel._forward_inference",
+        "rlinf.models.embodiment.dreamzero.patch.wan_causal_model_forward_blocks._forward_inference",
     )
     Patcher.add_patch(
         "groot.vla.data.schema.embodiment_tags.EmbodimentTag",
@@ -198,6 +238,15 @@ def get_model(cfg: DictConfig, torch_dtype=None):
         if not hasattr(ah, "trt_context"):
             ah.trt_context = None
     _promote_scalar_params_to_1d(model)
-    model = model.to(dtype=torch_dtype)
+    if is_rl_mode and torch_dtype is not None:
+        # Keep frozen encoders in BF16 and cast trainable DiT / ValueHead to torch_dtype.
+        model.action_head.text_encoder.to(dtype=torch.bfloat16)
+        model.action_head.image_encoder.to(dtype=torch.bfloat16)
+        model.action_head.vae.to(dtype=torch.bfloat16)
+        model.action_head.model.to(dtype=torch_dtype)
+        if model.value_head is not None:
+            model.value_head.to(dtype=torch_dtype)
+    elif torch_dtype is not None:
+        model = model.to(dtype=torch_dtype)
 
     return model

@@ -12,13 +12,26 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""DreamZero policy wrapper supporting SFT and full-DiT Flow-SDE PPO."""
+
+from __future__ import annotations
+
 import logging
-from typing import Any, Optional
+from dataclasses import dataclass, field
+from typing import Literal
 
 import numpy as np
 import torch
-from groot.vla.model.dreamzero.base_vla import VLA
+from einops import rearrange
+from groot.vla.data.transform import ComposedModalityTransform
+from groot.vla.data.transform.concat import ConcatTransform
+from groot.vla.model.dreamzero.base_vla import VLA, VLAConfig
+from groot.vla.model.dreamzero.modules.wan_video_dit_action_casual_chunk import (
+    CausalWanAttentionBlock,
+)
 from tianshou.data import Batch
+from torch import nn
+from transformers.configuration_utils import PretrainedConfig
 
 from rlinf.data.datasets.dreamzero.data_transforms import (
     collect_dreamzero_dataset_keys,
@@ -26,15 +39,82 @@ from rlinf.data.datasets.dreamzero.data_transforms import (
     rollout_obs_layout_for_embodiment,
 )
 from rlinf.models.embodiment.base_policy import BasePolicy, ForwardType
-from rlinf.models.embodiment.dreamzero.dreamzero_config import DreamZeroConfig
+from rlinf.models.embodiment.dreamzero.flow_sde import (
+    ConfigValue,
+    DreamZeroRLConfig,
+    PromptEmbeddingCache,
+    compute_critic_values,
+    replay_flow_sde_forward,
+    run_frame0_prefill,
+    sample_flow_sde_rollout,
+)
+from rlinf.models.embodiment.modules.value_head import ValueHead
 from rlinf.scheduler import AcceleratorType, Worker
+
+ObsValue = torch.Tensor | np.ndarray | list[str] | str | None
+ForwardInputMap = dict[str, torch.Tensor]
+RolloutResultMap = dict[str, torch.Tensor | ForwardInputMap]
+
+
+@dataclass
+class DreamZeroConfig(VLAConfig):
+    """DreamZero model configuration combining Wan2.2 DiT and RL Flow-SDE options."""
+
+    model_type = "dreamzero"
+    backbone_cfg: PretrainedConfig = field(
+        default=None, metadata={"help": "Backbone configuration."}
+    )
+    action_head_cfg: PretrainedConfig = field(
+        default=None, metadata={"help": "Action head configuration."}
+    )
+    action_horizon: int = field(default=None, metadata={"help": "Action horizon."})
+    action_dim: int = field(default=None, metadata={"help": "Action dimension."})
+    num_action_chunks: int = field(
+        default=16, metadata={"help": "Number of action chunks."}
+    )
+    denoising_steps: int | None = field(
+        default=None, metadata={"help": "Number of Flow-SDE denoising steps."}
+    )
+    add_value_head: bool | None = field(
+        default=None, metadata={"help": "Attach a critic value head for PPO."}
+    )
+    env_action_dim: int | None = field(
+        default=None,
+        metadata={"help": "Environment action width for PPO logprob slice."},
+    )
+    rl_head_config: dict[str, ConfigValue] | None = field(
+        default=None, metadata={"help": "RL Flow-SDE and critic head options."}
+    )
+    relative_action: bool = field(default=False, metadata={"help": "Relative action."})
+    relative_action_per_horizon: bool = field(
+        default=False, metadata={"help": "Relative action per horizon."}
+    )
+    relative_action_keys: list[str] | None = field(
+        default=None, metadata={"help": "Relative action keys."}
+    )
+    data_transforms: ComposedModalityTransform = field(
+        default=None,
+        metadata={
+            "help": "Transforming data modalities, e.g. video frame augmentation or action normalization."
+        },
+    )
+    embodiment_tag: str = field(
+        default=None, metadata={"help": "Embodiment tag for rollout obs mapping."}
+    )
+
+    def __init__(self, **kwargs: ConfigValue) -> None:
+        super().__init__(**kwargs)
+        for key, value in kwargs.items():
+            setattr(self, key, value)
 
 
 class DreamZeroPolicy(VLA, BasePolicy):
-    """Lightweight DreamZero action model: IdentityBackbone + WANPolicyHead."""
+    """DreamZero action policy: IdentityBackbone + WANPolicyHead + optional ValueHead."""
 
-    # CausalWanModel has to be wrapped to avoid a FSDP2 bug
-    # when using with gradient checkpointing
+    compile_block_types: tuple[type[nn.Module], ...] = (CausalWanAttentionBlock,)
+
+    # CausalWanModel has to be wrapped to avoid an FSDP2 bug
+    # when using gradient checkpointing.
     _no_split_modules = [
         "T5SelfAttention",  # text encoder
         "AttentionBlock",  # vae
@@ -42,12 +122,9 @@ class DreamZeroPolicy(VLA, BasePolicy):
         "CausalWanAttentionBlock",  # action head layer
     ]
 
-    def __init__(
-        self,
-        config: DreamZeroConfig,
-    ):
+    def __init__(self, config: DreamZeroConfig) -> None:
         super().__init__(config)
-        self.config = config
+        self.config: DreamZeroConfig = config
         embodiment_tag = config.embodiment_tag
         if embodiment_tag is None:
             raise ValueError(
@@ -57,98 +134,101 @@ class DreamZeroPolicy(VLA, BasePolicy):
         _, _, action_keys, _ = collect_dreamzero_dataset_keys(
             config.data_transforms, embodiment_tag
         )
-        self._action_keys = tuple(action_keys)
+        self._action_keys: tuple[str, ...] = tuple(action_keys)
 
-    # This method is called in FSDPModelManager.setup_model_and_optimizer
-    def gradient_checkpointing_enable(self, gradient_checkpointing_kwargs={}):
-        try:
-            diffusion_model = getattr(getattr(self, "action_head", None), "model", None)
-            enabled = True
-            use_reentrant = gradient_checkpointing_kwargs.get("use_reentrant", True)
+        self.rl_config: DreamZeroRLConfig = DreamZeroRLConfig.from_mapping(
+            config.rl_head_config,
+            add_value_head=config.add_value_head,
+            denoising_steps=config.denoising_steps,
+            env_action_dim=config.env_action_dim,
+        )
+        self.action_chunk: int = int(config.num_action_chunks)
+        self.env_action_dim: int = self._resolve_env_action_dim()
+        self._prompt_emb_cache: PromptEmbeddingCache = PromptEmbeddingCache(
+            maxsize=self.rl_config.prompt_cache_size
+        )
 
-            if diffusion_model is None:
-                raise ValueError("DreamZero policy must have action_head.")
-
-            if hasattr(diffusion_model, "_set_gradient_checkpointing"):
-                diffusion_model._set_gradient_checkpointing(diffusion_model, enabled)
-            elif hasattr(diffusion_model, "gradient_checkpointing"):
-                diffusion_model.gradient_checkpointing = enabled
-
-            setattr(
-                diffusion_model, "gradient_checkpointing_use_reentrant", use_reentrant
+        self.value_head: ValueHead | None = None
+        if self.rl_config.add_value_head:
+            dit_dim = int(self.action_head.model.dim)
+            self.value_head = ValueHead(
+                input_dim=dit_dim * 2,
+                hidden_sizes=self.rl_config.value_head_hidden_sizes,
+                output_dim=1,
+                activation=self.rl_config.value_head_activation,
+                bias_last=self.rl_config.value_head_bias_last,
             )
+        for block in self.action_head.model.blocks:
+            block.gradient_checkpointing = False
+            block.gradient_checkpointing_use_reentrant = False
 
-            logging.warning(
-                "DreamZero gradient checkpointing is enabled. If you encounter errors "
-                "or memory leaks, consider: (1) upgrading to PyTorch 2.10 or later; "
-                "(2) using use_reentrant=True to avoid issues when CUDA graphs and "
-                "gradient checkpointing are used together."
-            )
+    def _resolve_env_action_dim(self) -> int:
+        if self.rl_config.env_action_dim is not None:
+            return self.rl_config.env_action_dim
+        for transform in self.config.data_transforms.transforms:
+            if isinstance(transform, ConcatTransform) and transform.action_dims:
+                total = sum(
+                    int(transform.action_dims[key])
+                    for key in self._action_keys
+                    if key in transform.action_dims
+                )
+                if total > 0:
+                    return total
+        return int(self.config.action_dim)
 
-        except Exception:
-            pass
+    def _sync_action_head_device(self) -> torch.device:
+        device = self.device
+        self.action_head._device = device
+        return device
 
-    def apply(self, batch: Batch, **kwargs) -> Batch:
-        """Run the forward modality pipeline on rollout observations.
+    def _compute_dtype(self) -> torch.dtype:
+        return torch.bfloat16
 
-        Input ``batch.obs`` is already in DreamZero modality keys (e.g.
-        ``video.image``, ``state.state``, language key) from
-        ``_observation_convert``. This method delegates to
-        ``config.data_transforms``, built in ``get_model`` from Hydra cfg and
-        ``metadata.json`` (via ``load_dreamzero_dataset_metadata`` +
-        ``data_transforms.set_metadata``).
+    def to(
+        self,
+        *args: torch.device | torch.dtype | str | int | bool | torch.Tensor,
+        **kwargs: torch.device | torch.dtype | str | int | bool | torch.Tensor,
+    ) -> DreamZeroPolicy:
+        result = super().to(*args, **kwargs)
+        target_device = self._sync_action_head_device()
+        if target_device.type == "cpu":
+            self._prompt_emb_cache.clear()
+        return result
 
-        Pipeline (libero_sim example, see ``libero_sim._build_composed_transform``):
+    # Called by FSDPModelManager.setup_model_and_optimizer.
+    def gradient_checkpointing_enable(
+        self, gradient_checkpointing_kwargs: dict[str, bool] | None = None
+    ) -> None:
+        ckpt_kwargs = gradient_checkpointing_kwargs or {}
+        diffusion_model = self.action_head.model
+        use_reentrant = bool(ckpt_kwargs.get("use_reentrant", False))
+        diffusion_model._set_gradient_checkpointing(diffusion_model, True)
+        diffusion_model.gradient_checkpointing_use_reentrant = use_reentrant
+        for block in diffusion_model.blocks:
+            block.gradient_checkpointing = True
+            block.gradient_checkpointing_use_reentrant = use_reentrant
+        logging.warning(
+            "DreamZero gradient checkpointing enabled (use_reentrant=%s).",
+            use_reentrant,
+        )
 
-        1. Video / state / action preprocessing and normalization
-           (``StateActionTransform`` uses q99 stats from metadata).
-        2. ``ConcatTransform.apply``: concat per-key tensors into flat
-           ``state`` / ``action`` vectors. Per-key widths come from metadata
-           (e.g. ``action.actions`` shape ``[7]`` for Libero).
-        3. ``DreamTransform.apply``: pad state/action to ``max_state_dim`` /
-           ``max_action_dim`` (typically 32 from yaml) so the WAN action head
-           always sees a fixed width. Extra padded dims are zeros and masked
-           during training; at inference the model still outputs width 32.
+    def gradient_checkpointing_disable(self) -> None:
+        diffusion_model = self.action_head.model
+        diffusion_model._set_gradient_checkpointing(diffusion_model, False)
+        for block in diffusion_model.blocks:
+            block.gradient_checkpointing = False
 
-        The returned ``batch.normalized_obs`` is the dict consumed by
-        ``lazy_joint_video_action_causal`` (tokens, video, padded actions, etc.).
-        """
-        obs = batch.obs
-        normalized_input = self.config.data_transforms(obs)
-        batch.normalized_obs = normalized_input
+    def apply(self, batch: Batch) -> Batch:
+        """Run the forward modality pipeline on rollout observations."""
+        batch.normalized_obs = self.config.data_transforms(batch.obs)
         return batch
 
-    def unapply(self, batch: Batch, obs: Optional[dict] = None, **kwargs):
-        """Invert model actions back to environment-scale per-modality tensors.
-
-        ``batch.normalized_action`` is ``action_pred`` from the WAN head, shape
-        ``[..., max_action_dim]`` (e.g. 32), matching the padded width from
-        ``DreamTransform.apply``. Environment DOF is smaller (e.g. Libero 7);
-        that width is **not** taken from Hydra ``action_dim`` on the policy—it
-        comes from ``metadata.json`` loaded at build time:
-
-        - ``get_model`` calls ``data_transforms.set_metadata(metadata)``.
-        - ``ConcatTransform.set_metadata`` sets ``action_dims["action.actions"]``
-          from ``metadata.modalities.action.<key>.shape[0]`` (7 for libero_sim).
-        - On ``unapply``, transforms run in reverse order:
-          ``DreamTransform.unapply`` (passthrough) →
-          ``ConcatTransform.unapply`` slices ``[..., 0:env_dim]`` per
-          ``action_concat_order`` → ``StateActionTransform.unapply`` reverses
-          q99 normalization.
-
-        Output is a dict like ``{"action.actions": tensor}`` with **env** width
-        (7 for Libero). ``predict_action_batch`` then merges keys via
-        ``_actions_from_unapply`` for the sim.
-
-        If ``relative_action`` / ``relative_action_per_horizon`` is enabled,
-        optionally adds the last ``state.*`` from ``obs`` (converted rollout
-        obs passed from ``predict_action_batch``) to obtain absolute actions.
-        """
+    def unapply(self, batch: Batch, obs: dict[str, ObsValue] | None = None) -> Batch:
+        """Invert model actions back to environment-scale per-modality tensors."""
         unnormalized_action = self.config.data_transforms.unapply(
             {"action": batch.normalized_action.cpu()}
         )
 
-        # Check if relative_action is enabled and convert relative to absolute
         relative_action = self.config.relative_action
         relative_action_per_horizon = self.config.relative_action_per_horizon
         relative_action_keys = self.config.relative_action_keys
@@ -160,89 +240,64 @@ class DreamZeroPolicy(VLA, BasePolicy):
             for key in relative_action_keys:
                 action_key = f"action.{key}"
                 state_key = f"state.{key}"
-
                 if action_key not in unnormalized_action:
                     continue
 
-                # Try to find the state data - check multiple possible key formats
-                last_state = None
-
-                # Format 1: Direct key like "state.joint_position"
-                if state_key in obs:
-                    last_state = obs[state_key]
-                else:
-                    # Format 2: Search for keys containing both "state" and the key name
-                    for obs_key in obs.keys():
+                last_state = obs.get(state_key)
+                if last_state is None:
+                    for obs_key, obs_val in obs.items():
                         if "state" in obs_key and key in obs_key:
-                            last_state = obs[obs_key]
+                            last_state = obs_val
                             break
-
-                    # Format 3: If key is "joint_position" and obs has "state" key directly
-                    # This handles cases where the observation uses modality-level keys
-                    if last_state is None and "state" in obs:
-                        state_data = obs["state"]
-                        # Check if the state data shape matches the action shape
-                        action_dim = unnormalized_action[action_key].shape[-1]
-                        if torch.is_tensor(state_data):
-                            state_dim = state_data.shape[-1]
-                        elif isinstance(state_data, np.ndarray):
-                            state_dim = state_data.shape[-1]
-                        else:
-                            state_dim = None
-
-                        if state_dim == action_dim:
+                if last_state is None and "state" in obs:
+                    state_data = obs["state"]
+                    action_dim = unnormalized_action[action_key].shape[-1]
+                    if isinstance(state_data, (torch.Tensor, np.ndarray)):
+                        if state_data.shape[-1] == action_dim:
                             last_state = state_data
 
-                if last_state is None:
+                if not isinstance(last_state, (torch.Tensor, np.ndarray)):
                     continue
-
-                if torch.is_tensor(last_state):
-                    last_state = last_state.cpu().numpy()
-
-                # Shape is (B, T, D) or (T, D), we want the last timestep
-                # After indexing: (B, D) or (D,)
-                if len(last_state.shape) >= 2:
-                    last_state = last_state[..., -1, :]  # Get the last timestep
-
-                # Action shape is (horizon, D) or (B, horizon, D)
-                # Expand dims to broadcast: (D,) -> (1, D) or (B, D) -> (B, 1, D)
-                if len(unnormalized_action[action_key].shape) > len(last_state.shape):
-                    last_state = np.expand_dims(
-                        last_state, axis=-2
-                    )  # Add horizon dimension
-
-                # Add state to relative action to get absolute action
+                if isinstance(last_state, torch.Tensor):
+                    last_state_arr = last_state.cpu().numpy()
+                else:
+                    last_state_arr = last_state
+                if len(last_state_arr.shape) >= 2:
+                    last_state_arr = last_state_arr[..., -1, :]
+                if len(unnormalized_action[action_key].shape) > len(
+                    last_state_arr.shape
+                ):
+                    last_state_arr = np.expand_dims(last_state_arr, axis=-2)
                 unnormalized_action[action_key] = (
-                    unnormalized_action[action_key] + last_state
+                    unnormalized_action[action_key] + last_state_arr
                 )
 
         batch.act = unnormalized_action
         return batch
 
-    def _process_batch(self, batch: Batch) -> dict[str, Any]:
-        """Process batch."""
-        # Normalize / transform
+    def _process_batch(self, batch: Batch) -> dict[str, torch.Tensor]:
         batch = self.apply(batch)
         normalized_input = batch.normalized_obs
-        # If the normalized input is still a Batch, flatten it into a pure dict
         if isinstance(normalized_input, Batch):
             normalized_input = normalized_input.__getstate__()
-        # Do dtype cast if needed
-        target_dtype = next(self.parameters()).dtype
+        target_dtype = next(self.action_head.model.parameters()).dtype
+        processed: dict[str, torch.Tensor] = {}
         for k, v in normalized_input.items():
-            if (
-                torch.is_tensor(v)
-                and v.dtype == torch.float32
-                and target_dtype != torch.float32
-            ):
-                normalized_input[k] = v.to(dtype=target_dtype)
-        return normalized_input
+            if not isinstance(v, torch.Tensor):
+                continue
+            if v.dtype == torch.float32 and target_dtype != torch.float32:
+                processed[k] = v.to(dtype=target_dtype)
+            else:
+                processed[k] = v
+        return processed
 
-    def _observation_convert(self, env_obs: dict) -> dict:
+    def _observation_convert(self, env_obs: dict[str, ObsValue]) -> dict[str, ObsValue]:
         """Map RLinf rollout observations to DreamZero modality keys."""
         return convert_rollout_env_obs(self.config.embodiment_tag, env_obs)
 
-    def _actions_from_unapply(self, act_dict: dict[str, Any]) -> np.ndarray:
+    def _actions_from_unapply(
+        self, act_dict: dict[str, torch.Tensor | np.ndarray]
+    ) -> np.ndarray:
         """Concatenate per-key unnormalized actions in dataset concat order."""
         parts: list[np.ndarray] = []
         for key in self._action_keys:
@@ -252,71 +307,206 @@ class DreamZeroPolicy(VLA, BasePolicy):
                     f"available keys: {sorted(act_dict)}."
                 )
             value = act_dict[key]
-            if torch.is_tensor(value):
+            if isinstance(value, torch.Tensor):
                 value = value.detach().cpu().numpy()
             parts.append(np.asarray(value))
         if len(parts) == 1:
             return parts[0]
         return np.concatenate(parts, axis=-1)
 
-    def predict_action_batch(self, env_obs, mode, **kwargs) -> np.ndarray:
-        """
-        input:
-            env_obs:
-                - main_images: [B,H,W,C] uint8
-                - wrist_images: [B,H,W,C] (optional, embodiment-specific)
-                - extra_view_images: [B,N,H,W,C] (optional, e.g. oxe_droid)
-                - states: [B,D]
-                - task_descriptions: list[str] or None
-        output:
-            actions: np.ndarray [B, num_action_chunks, action_dim]
-            result: dict  # compatible with rollout interface"""
+    @torch.no_grad()
+    def _encode_frozen_conditions(
+        self, normalized_input: dict[str, torch.Tensor]
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Encode single-frame video, CLIP features, and cached UMT5 prompt embeddings."""
+        device = self._sync_action_head_device()
+        self.action_head.set_frozen_modules_to_eval_mode()
+        compute_dtype = self._compute_dtype()
 
+        videos = normalized_input["images"].to(device=device)
+        videos = rearrange(videos, "b t h w c -> b c t h w")
+        if videos.dtype == torch.uint8:
+            videos = videos.float() / 255.0
+            batch_size, channels, num_frames, height, width = videos.shape
+            videos = videos.permute(0, 2, 1, 3, 4).reshape(
+                batch_size * num_frames, channels, height, width
+            )
+            videos = self.action_head.normalize_video(videos)
+            videos = videos.reshape(
+                batch_size, num_frames, channels, height, width
+            ).permute(0, 2, 1, 3, 4)
+        videos = videos.to(dtype=compute_dtype)
+
+        target_h = self.action_head.config.target_video_height
+        target_w = self.action_head.config.target_video_width
+        if target_h is not None and target_w is not None:
+            batch_size, channels, num_frames, height, width = videos.shape
+            if (height, width) != (target_h, target_w):
+                videos = torch.nn.functional.interpolate(
+                    videos.reshape(batch_size * num_frames, channels, height, width),
+                    size=(target_h, target_w),
+                    mode="bilinear",
+                    align_corners=False,
+                ).reshape(batch_size, channels, num_frames, target_h, target_w)
+
+        first_frame = videos[:, :, :1]  # [B, 3, 1, 160, 320]
+        clip_input = first_frame.transpose(1, 2)  # [B, 1, 3, 160, 320]
+
+        with torch.amp.autocast(device_type=device.type, dtype=compute_dtype):
+            clip_feas = self.action_head.image_encoder.encode_image(clip_input).to(
+                device=device, dtype=compute_dtype
+            )
+            self.action_head._ensure_vae_on_device(first_frame)
+            first_frame_latent = self.action_head.vae.encode(
+                first_frame,
+                tiled=self.action_head.tiled,
+                tile_size=(
+                    self.action_head.tile_size_height,
+                    self.action_head.tile_size_width,
+                ),
+                tile_stride=(
+                    self.action_head.tile_stride_height,
+                    self.action_head.tile_stride_width,
+                ),
+            ).to(device=device, dtype=compute_dtype)
+
+        text = normalized_input["text"].to(device=device, dtype=torch.int64)
+        text_mask = normalized_input["text_attention_mask"].to(
+            device=device, dtype=torch.int64
+        )
+        prompt_embs = self._prompt_emb_cache.encode_batch(
+            text,
+            text_mask,
+            self.action_head.text_encoder,
+            target_device=device,
+            target_dtype=compute_dtype,
+            sync_across_ranks=False,
+        )
+
+        state = normalized_input["state"].to(device=device, dtype=compute_dtype)
+        embodiment_id = torch.zeros((state.shape[0],), device=device, dtype=torch.int64)
+        return first_frame_latent, clip_feas, prompt_embs, state, embodiment_id
+
+    @torch.no_grad()
+    def predict_value_batch(self, env_obs: dict[str, ObsValue]) -> torch.Tensor:
+        """Estimate ``[B, 1]`` FP32 values via Stage-1 frame-0 prefill without denoising."""
         converted_obs = self._observation_convert(env_obs)
-        batch = Batch(obs=converted_obs)
-        # ---------- DreamZero inference ----------
-        normalized_input = self._process_batch(batch)
-        with torch.no_grad():
-            model_pred = self.lazy_joint_video_action_causal(normalized_input)
+        normalized_input = self._process_batch(Batch(obs=converted_obs))
+        first_frame_latent, clip_feas, prompt_embs, state, embodiment_id = (
+            self._encode_frozen_conditions(normalized_input)
+        )
+        device = first_frame_latent.device
+        compute_dtype = first_frame_latent.dtype
+        with torch.amp.autocast(device_type=device.type, dtype=compute_dtype):
+            want_values = self.value_head is not None
+            frame0_outputs = run_frame0_prefill(
+                dit_model=self.action_head.model,
+                first_frame_latent=first_frame_latent,
+                prompt_embs=prompt_embs,
+                clip_feas=clip_feas,
+                state=state,
+                embodiment_id=embodiment_id,
+                return_state_emb=want_values,
+            )
+            if want_values:
+                assert len(frame0_outputs) == 3
+                _, frame0_hidden, state_emb = frame0_outputs
+            else:
+                assert len(frame0_outputs) == 2
+                _, frame0_hidden = frame0_outputs
+                state_emb = None
+            return compute_critic_values(
+                dit_model=self.action_head.model,
+                value_head=self.value_head,
+                frame0_hidden=frame0_hidden,
+                state=state,
+                embodiment_id=embodiment_id,
+                detach_critic_input=self.rl_config.detach_critic_input,
+                state_emb=state_emb,
+            )
 
-        normalized_action = model_pred["action_pred"].float()
+    @torch.no_grad()
+    def predict_action_batch(
+        self,
+        env_obs: dict[str, ObsValue],
+        mode: Literal["train", "eval"] = "train",
+        **kwargs: bool | int | float | str | None,
+    ) -> tuple[np.ndarray, RolloutResultMap]:
+        """Run single-chunk Flow-SDE rollout and return actions plus cached replay inputs."""
+        del kwargs
+        converted_obs = self._observation_convert(env_obs)
+        normalized_input = self._process_batch(Batch(obs=converted_obs))
+        first_frame_latent, clip_feas, prompt_embs, state, embodiment_id = (
+            self._encode_frozen_conditions(normalized_input)
+        )
+        device = first_frame_latent.device
+        compute_dtype = first_frame_latent.dtype
 
-        batch = self.unapply(
-            Batch(normalized_action=normalized_action),
+        with torch.amp.autocast(device_type=device.type, dtype=compute_dtype):
+            flow_result = sample_flow_sde_rollout(
+                dit_model=self.action_head.model,
+                value_head=self.value_head,
+                rl_config=self.rl_config,
+                first_frame_latent=first_frame_latent,
+                prompt_embs=prompt_embs,
+                clip_feas=clip_feas,
+                state=state,
+                embodiment_id=embodiment_id,
+                action_horizon=int(self.action_horizon),
+                action_chunk=self.action_chunk,
+                env_action_dim=self.env_action_dim,
+                mode=mode,
+                compute_values=self.value_head is not None,
+            )
+
+        unapplied = self.unapply(
+            Batch(normalized_action=flow_result.action_pred.float()),
             obs=converted_obs,
         )
-        actions = self._actions_from_unapply(batch.act)
+        actions = self._actions_from_unapply(unapplied.act)[:, : self.action_chunk]
 
         if self._rollout_obs_layout.binarize_gripper:
             actions[..., -1] = np.where(actions[..., -1] > 0, 1.0, -1.0).astype(
                 actions.dtype
             )
 
-        flat = (
-            torch.as_tensor(actions, dtype=torch.float32)
-            .reshape(actions.shape[0], -1)
-            .cpu()
-        )
-        forward_inputs = {"action": flat}
-        result = {
-            "prev_logprobs": torch.zeros_like(flat, dtype=torch.float32),
-            "prev_values": torch.zeros((flat.shape[0], 1), dtype=torch.float32),
+        forward_inputs: ForwardInputMap = {
+            "first_frame_latent": first_frame_latent.detach().to(torch.bfloat16).cpu(),
+            "clip_feas": clip_feas.detach().to(torch.bfloat16).cpu(),
+            "video_x_t": flow_result.video_x_t.detach().to(torch.bfloat16).cpu(),
+            "chains": flow_result.chains.detach().float().cpu(),
+            "denoise_inds": flow_result.denoise_inds.detach().to(torch.int64).cpu(),
+            "state": state.detach().to(torch.bfloat16).cpu(),
+            "embodiment_id": embodiment_id.detach().to(torch.int64).cpu(),
+            "text": normalized_input["text"].detach().to(torch.int64).cpu(),
+            "text_attention_mask": normalized_input["text_attention_mask"]
+            .detach()
+            .to(torch.int64)
+            .cpu(),
+        }
+        result: RolloutResultMap = {
+            "prev_logprobs": flow_result.prev_logprobs.detach().float().cpu(),
+            "prev_values": flow_result.prev_values.detach().float().cpu(),
             "forward_inputs": forward_inputs,
         }
         return actions, result
 
-    def forward(self, forward_type=ForwardType.DEFAULT, **kwargs):
+    def forward(
+        self,
+        forward_type: ForwardType = ForwardType.DEFAULT,
+        **kwargs: torch.Tensor | ForwardInputMap | bool | int | float | str | None,
+    ) -> dict[str, torch.Tensor | None]:
         if forward_type == ForwardType.DEFAULT:
             return self.default_forward(**kwargs)
-        elif forward_type == ForwardType.SFT:
+        if forward_type == ForwardType.SFT:
             return self.sft_forward(**kwargs)
-        else:
-            raise NotImplementedError
+        raise NotImplementedError(f"Unsupported forward_type: {forward_type!r}.")
 
-    def sft_forward(self, data=None, **kwargs):
-        # Mark the start of each training iteration so PyTorch knows when
-        # to reclaim memory held by CUDA graphs from the previous iteration.
-        # NPU skips the compile wrappers, so it has no CUDA graphs to mark.
+    def sft_forward(
+        self,
+        data: dict[str, torch.Tensor] | None = None,
+        **kwargs: dict[str, torch.Tensor] | None,
+    ) -> dict[str, torch.Tensor]:
         if Worker.accelerator_type != AcceleratorType.NPU:
             torch.compiler.cudagraph_mark_step_begin()
 
@@ -324,9 +514,7 @@ class DreamZeroPolicy(VLA, BasePolicy):
             data = kwargs.get("data")
         if data is None:
             raise ValueError("sft_forward requires `data` from the SFT dataloader.")
-        # Upstream uses _device for latent transfers, noise and autocast, and
-        # moves the inputs to self.device; keep the two on the same device.
-        self.action_head._device = self.device
+        self._sync_action_head_device()
         outputs = super().forward(data)
         if hasattr(outputs, "data"):
             outputs = outputs.data
@@ -336,8 +524,64 @@ class DreamZeroPolicy(VLA, BasePolicy):
 
     def default_forward(
         self,
-        forward_inputs: dict[str, torch.Tensor],
-        **kwargs,
-    ) -> dict[str, Any]:
-        """Default forward pass."""
-        raise NotImplementedError
+        forward_inputs: ForwardInputMap,
+        compute_logprobs: bool = True,
+        compute_entropy: bool = False,
+        compute_values: bool = True,
+        use_cache: bool = False,
+        prev_logprobs: torch.Tensor | None = None,
+        **kwargs: torch.Tensor | bool | int | float | str | None,
+    ) -> dict[str, torch.Tensor | None]:
+        """Two-stage differentiable DiT replay from Plan-A cached frozen features."""
+        del compute_logprobs, use_cache, kwargs
+        device = self._sync_action_head_device()
+        self.action_head.set_frozen_modules_to_eval_mode()
+        compute_dtype = self._compute_dtype()
+
+        first_frame_latent = forward_inputs["first_frame_latent"].to(
+            device=device, dtype=compute_dtype
+        )
+        clip_feas = forward_inputs["clip_feas"].to(device=device, dtype=compute_dtype)
+        video_x_t = forward_inputs["video_x_t"].to(device=device, dtype=compute_dtype)
+        chains = forward_inputs["chains"].to(device=device)
+        denoise_inds = forward_inputs["denoise_inds"].to(
+            device=device, dtype=torch.int64
+        )
+        state = forward_inputs["state"].to(device=device, dtype=compute_dtype)
+        embodiment_id = forward_inputs["embodiment_id"].to(
+            device=device, dtype=torch.int64
+        )
+        text = forward_inputs["text"].to(device=device, dtype=torch.int64)
+        text_mask = forward_inputs["text_attention_mask"].to(
+            device=device, dtype=torch.int64
+        )
+
+        # Zero VAE/CLIP execution; UMT5 runs only on synchronized prompt cache misses.
+        prompt_embs = self._prompt_emb_cache.encode_batch(
+            text,
+            text_mask,
+            self.action_head.text_encoder,
+            target_device=device,
+            target_dtype=compute_dtype,
+            sync_across_ranks=True,
+        )
+
+        with torch.amp.autocast(device_type=device.type, dtype=compute_dtype):
+            return replay_flow_sde_forward(
+                dit_model=self.action_head.model,
+                value_head=self.value_head,
+                rl_config=self.rl_config,
+                first_frame_latent=first_frame_latent,
+                prompt_embs=prompt_embs,
+                clip_feas=clip_feas,
+                video_x_t=video_x_t,
+                chains=chains,
+                denoise_inds=denoise_inds,
+                state=state,
+                embodiment_id=embodiment_id,
+                action_chunk=self.action_chunk,
+                env_action_dim=self.env_action_dim,
+                compute_values=compute_values,
+                compute_entropy=compute_entropy,
+                prev_logprobs=prev_logprobs,
+            )

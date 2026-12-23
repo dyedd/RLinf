@@ -12,18 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from rlinf.models.embodiment.dreamzero.patch.wan_causal_model_forward_train import (
-    _forward_train,
+from rlinf.models.embodiment.dreamzero.patch.wan_causal_model_forward_blocks import (
+    _forward_blocks,
+    _forward_inference,
+    wrap_causal_wan_block_forward,
 )
-from rlinf.models.embodiment.dreamzero.patch.wan_video_vae import (
-    WanVideoVAE,
-    WanVideoVAE38,
-    WanVideoVAEStateDictConverter,
+from rlinf.models.embodiment.dreamzero.patch.wan_policy_head_init import (
+    wrap_wan_policy_head_init,
 )
 
 __all__ = [
-    "WanVideoVAE",
-    "WanVideoVAE38",
-    "WanVideoVAEStateDictConverter",
-    "_forward_train",
+    "_forward_blocks",
+    "_forward_inference",
+    "wrap_causal_wan_block_forward",
+    "wrap_wan_policy_head_init",
 ]

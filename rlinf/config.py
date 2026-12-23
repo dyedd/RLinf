@@ -1806,6 +1806,36 @@ def validate_embodied_cfg(cfg):
         f"Supported embodied models: {sorted([x.value for x in EMBODIED_MODEL])}; "
         f"supported diffusion models: {sorted([x.value for x in DIFFUSION_MODELS])}."
     )
+    if model_type == SupportedModel.DREAMZERO:
+        from rlinf.models.embodiment.dreamzero.dreamzero_config import (
+            validate_dreamzero_model_cfg,
+        )
+
+        validated_model_cfg = validate_dreamzero_model_cfg(model_cfg)
+        if only_eval:
+            cfg.rollout.model = validated_model_cfg
+        else:
+            cfg.actor.model = validated_model_cfg
+            if (
+                cfg.get("rollout", None) is not None
+                and cfg.rollout.get("model", None) is not None
+            ):
+                rollout_overrides = OmegaConf.to_container(
+                    cfg.rollout.model, resolve=True
+                )
+                if isinstance(rollout_overrides, dict):
+                    cfg.rollout.model = OmegaConf.merge(
+                        validated_model_cfg,
+                        OmegaConf.create(
+                            {
+                                key: value
+                                for key, value in rollout_overrides.items()
+                                if value is not None
+                            }
+                        ),
+                    )
+        model_cfg = validated_model_cfg
+
     if model_type == SupportedModel.OPENWAM:
         if not only_eval:
             raise ValueError(
