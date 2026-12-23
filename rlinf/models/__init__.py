@@ -527,6 +527,13 @@ def _register_builtin_models():
         category="embodied",
         force=True,
     )
+    from rlinf.models.embodiment.loongforge import register as _register_loongforge
+
+    try:
+        _register_loongforge()
+    except ModuleNotFoundError as exc:
+        if exc.name != "loongforge":
+            raise
 
 
 _register_builtin_models()
