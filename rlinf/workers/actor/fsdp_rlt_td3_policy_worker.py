@@ -26,9 +26,8 @@ class RLTTD3LossMixin(RLTACLossMixin):
     """Ablation-style TD3 actor objective over current RLT replay fields."""
 
     def _next_actions_for_critic_target(self, next_obs):
-        return self.target_model(
-            forward_type=ForwardType.SAC,
-            obs=next_obs,
+        return self.forward_model(
+            {"forward_type": ForwardType.SAC, "obs": next_obs}, model=self.target_model
         )
 
     def _human_mask(
@@ -115,14 +114,16 @@ class RLTTD3LossMixin(RLTACLossMixin):
         reference_dropout_prob = float(
             self.cfg.algorithm.get("reference_dropout_prob", 0.0)
         )
-        pi, log_pi, _ = self.model(
-            forward_type=ForwardType.SAC,
-            obs=curr_obs,
-            apply_reference_dropout=reference_dropout_prob > 0.0,
-            reference_dropout_prob=reference_dropout_prob,
-            apply_action_noise=bool(
-                self.cfg.algorithm.get("actor_update_action_noise", True)
-            ),
+        pi, log_pi, _ = self.forward_model(
+            {
+                "forward_type": ForwardType.SAC,
+                "obs": curr_obs,
+                "apply_reference_dropout": reference_dropout_prob > 0.0,
+                "reference_dropout_prob": reference_dropout_prob,
+                "apply_action_noise": bool(
+                    self.cfg.algorithm.get("actor_update_action_noise", True)
+                ),
+            }
         )
         if log_pi.ndim == 1:
             log_pi = log_pi.unsqueeze(-1)
@@ -132,11 +133,13 @@ class RLTTD3LossMixin(RLTACLossMixin):
         # the actor and critic forwards. Dynamically toggling critic
         # ``requires_grad`` here can leave FSDP post-backward hooks in an
         # invalid state, while the actor optimizer still excludes critic params.
-        all_qf_pi = self.model(
-            forward_type=ForwardType.SAC_Q,
-            obs=curr_obs,
-            actions=pi,
-            detach_encoder=True,
+        all_qf_pi = self.forward_model(
+            {
+                "forward_type": ForwardType.SAC_Q,
+                "obs": curr_obs,
+                "actions": pi,
+                "detach_encoder": True,
+            }
         )
 
         num_q_values = all_qf_pi.shape[-1]

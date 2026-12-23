@@ -21,6 +21,7 @@ from omegaconf.omegaconf import OmegaConf
 from rlinf.config import validate_cfg
 from rlinf.scheduler import Cluster
 from rlinf.utils.placement import HybridComponentPlacement
+from rlinf.workers.actor.backend import get_embodied_backend
 from rlinf.workers.env.async_env_worker import AsyncEnvWorker
 from rlinf.workers.reward.reward_worker import EmbodiedRewardWorker
 from rlinf.workers.rollout.hf.async_huggingface_worker import (
@@ -34,7 +35,7 @@ mp.set_start_method("spawn", force=True)
     version_base="1.1", config_path="config", config_name="maniskill_sac_mlp_async"
 )
 def main(cfg) -> None:
-    cfg = validate_cfg(cfg)
+    cfg = validate_cfg(cfg, is_async=True)
     print(json.dumps(OmegaConf.to_container(cfg, resolve=True), indent=2))
 
     cluster = Cluster(
@@ -45,7 +46,18 @@ def main(cfg) -> None:
     # Create actor worker group
     actor_placement = component_placement.get_strategy("actor")
 
-    if cfg.algorithm.loss_type == "embodied_sac":
+    backend = get_embodied_backend(cfg.actor.training_backend)
+    if backend is not None:
+        actor_worker_cls = backend.actor_selector(cfg)
+        if cfg.algorithm.loss_type == "decoupled_actor_critic":
+            from rlinf.runners.async_ppo_embodied_runner import AsyncPPOEmbodiedRunner
+
+            runner_cls = AsyncPPOEmbodiedRunner
+        else:
+            from rlinf.runners.async_embodied_runner import AsyncEmbodiedRunner
+
+            runner_cls = AsyncEmbodiedRunner
+    elif cfg.algorithm.loss_type == "embodied_sac":
         from rlinf.runners.async_embodied_runner import AsyncEmbodiedRunner
         from rlinf.workers.actor.async_fsdp_sac_policy_worker import (
             AsyncEmbodiedSACFSDPPolicy,

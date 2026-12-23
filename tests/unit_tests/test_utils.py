@@ -5166,3 +5166,76 @@ def test_all_reduce_dict_emulates_avg_on_gloo(tmp_path):
         nprocs=2,
         join=True,
     )
+
+
+def test_clear_memory_run_gc_switch(monkeypatch: pytest.MonkeyPatch) -> None:
+    import gc
+    import weakref
+
+    from rlinf.scheduler import Worker
+    from rlinf.utils.utils import clear_memory
+
+    class _RecordingPlatform:
+        sync_calls: int = 0
+        ipc_collect_calls: int = 0
+        empty_cache_calls: int = 0
+
+        @classmethod
+        def synchronize(cls) -> None:
+            cls.sync_calls += 1
+
+        @classmethod
+        def ipc_collect(cls) -> None:
+            cls.ipc_collect_calls += 1
+
+        @classmethod
+        def empty_cache(cls) -> None:
+            cls.empty_cache_calls += 1
+
+    class _CycleNode:
+        def __init__(self) -> None:
+            self.peer: _CycleNode | None = None
+
+    monkeypatch.setattr(Worker, "torch_platform", _RecordingPlatform)
+
+    gc_starts: list[int] = []
+
+    def _observe_gc(phase: str, info: dict[str, int]) -> None:
+        if phase == "start":
+            gc_starts.append(int(info.get("generation", -1)))
+
+    was_enabled = gc.isenabled()
+    gc.disable()
+    gc.callbacks.append(_observe_gc)
+    try:
+        node_a = _CycleNode()
+        node_b = _CycleNode()
+        node_a.peer = node_b
+        node_b.peer = node_a
+        cycle_ref = weakref.ref(node_a)
+        del node_a, node_b
+
+        clear_memory(sync=False, run_gc=False)
+        assert gc_starts == []
+        assert cycle_ref() is not None
+        assert _RecordingPlatform.sync_calls == 0
+        assert _RecordingPlatform.ipc_collect_calls == 1
+        assert _RecordingPlatform.empty_cache_calls == 1
+
+        clear_memory(sync=True, run_gc=False)
+        assert gc_starts == []
+        assert cycle_ref() is not None
+        assert _RecordingPlatform.sync_calls == 1
+        assert _RecordingPlatform.ipc_collect_calls == 2
+        assert _RecordingPlatform.empty_cache_calls == 2
+
+        clear_memory(sync=True, run_gc=True)
+        assert len(gc_starts) >= 1
+        assert cycle_ref() is None
+        assert _RecordingPlatform.sync_calls == 2
+        assert _RecordingPlatform.ipc_collect_calls == 3
+        assert _RecordingPlatform.empty_cache_calls == 3
+    finally:
+        gc.callbacks.remove(_observe_gc)
+        if was_enabled:
+            gc.enable()

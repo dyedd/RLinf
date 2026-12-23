@@ -32,6 +32,7 @@ from rlinf.utils.logging import get_logger
 ModelBuilder = Callable[[DictConfig, Optional[object]], object]
 ModelEnvCfgValidator = Callable[[DictConfig, str, DictConfig], None]
 _MODEL_REGISTRY: dict[str, ModelBuilder] = {}
+_MODEL_BUILDERS_OWN_SETUP: dict[str, bool] = {}
 _MODEL_ENV_CFG_VALIDATORS: dict[str, ModelEnvCfgValidator] = {}
 
 _LOCAL_FILE_SUFFIXES = (
@@ -113,12 +114,15 @@ def register_model(
     force: bool = False,
     obs_contract: ObsContract = ObsContract.STATE,
     validate_env_cfg: Optional[ModelEnvCfgValidator] = None,
-):
+    *,
+    builder_owns_setup: bool = False,
+) -> None:
     """Register a model builder (and optional per-env config validator) for cfg.model_type.
 
     ``obs_contract`` declares the observation shape the policy consumes at its
     training entry point, so config validation can match a policy to an
     algorithm without instantiating the model.
+    Set ``builder_owns_setup`` when the builder handles device placement and LoRA.
     """
     if not model_type:
         raise ValueError("model_type must be a non-empty string.")
@@ -136,6 +140,7 @@ def register_model(
         _MODEL_ENV_CFG_VALIDATORS[model_type] = validate_env_cfg
     elif force:
         _MODEL_ENV_CFG_VALIDATORS.pop(model_type, None)
+    _MODEL_BUILDERS_OWN_SETUP[model_type] = builder_owns_setup
     SupportedModel.register(model_type, force=force)
     model_kind = SupportedModel(model_type)
     if category == "embodied":
@@ -560,9 +565,14 @@ def merge_lora(model, path: str, scale: float):
     return merged
 
 
+def get_model_builder(model_type: str) -> ModelBuilder | None:
+    """Return the builder selected by the current process's model registry."""
+    return _MODEL_REGISTRY.get(model_type)
+
+
 def get_model(cfg: DictConfig):
     model_type = str(cfg.model_type)
-    model_builder = _MODEL_REGISTRY.get(model_type)
+    model_builder = get_model_builder(model_type)
     if model_builder is None:
         return None
 
@@ -577,6 +587,8 @@ def get_model(cfg: DictConfig):
 
     torch_dtype = torch_dtype_from_precision(model_cfg.precision)
     model = model_builder(model_cfg, torch_dtype)
+    if _MODEL_BUILDERS_OWN_SETUP.get(model_type, False):
+        return model
 
     if (
         Worker.torch_platform is not None

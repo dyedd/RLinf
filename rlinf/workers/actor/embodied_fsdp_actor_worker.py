@@ -14,6 +14,7 @@
 
 import math
 from collections import defaultdict
+from contextlib import AbstractContextManager
 from functools import cached_property
 from typing import Any, Callable, Iterator
 
@@ -39,8 +40,14 @@ from rlinf.envs.layout import EnvSpec
 from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
 from rlinf.hybrid_engines.weight_syncer import WeightSyncer
 from rlinf.models import get_model
-from rlinf.models.embodiment.base_policy import ForwardType
+from rlinf.models.embodiment.base_policy import (
+    ForwardArgument,
+    ForwardResult,
+    ForwardType,
+    compile_policy_blocks,
+)
 from rlinf.scheduler import Channel, Cluster, Worker
+from rlinf.scheduler.worker.worker import WorkerMeta
 from rlinf.utils.distributed import (
     all_reduce_dict,
 )
@@ -74,6 +81,14 @@ from rlinf.utils.utils import (
     masked_mean,
 )
 
+_REPLAY_WITH_PREVIOUS_LOGPROBS = {
+    SupportedModel.GR00T,
+    SupportedModel.GR00T_N1D6,
+    SupportedModel.GR00T_N1D7,
+    SupportedModel.ABOT_M0,
+    SupportedModel.DREAMZERO,
+}
+
 
 def _reshape_recompute_logprob_gap(
     logprob_gap: torch.Tensor, cfg: DictConfig
@@ -94,17 +109,51 @@ def _reshape_recompute_logprob_gap(
     return logprob_gap
 
 
-class EmbodiedFSDPActor(FSDPModelManager, Worker):
-    """FSDP-backed actor worker for embodied RL policy training.
+class EmbodiedActorMethods(metaclass=WorkerMeta):
+    replay_with_previous_logprobs: bool = False
+    _gc_after_training: bool = True
 
-    Owns the sharded embodied policy model, optimizer, and weight syncer.
-    Receives trajectory batches over channels, computes advantages and policy
-    updates, and broadcasts updated parameters to rollout workers.
-    """
+    def reshape_recompute_logprob_gap(self, logprob_gap: torch.Tensor) -> torch.Tensor:
+        """Restore action dimensions for logprob diagnostics."""
+        return _reshape_recompute_logprob_gap(logprob_gap, self.cfg)
 
-    def __init__(self, cfg: DictConfig):
+    def get_forward_kwargs(
+        self, prev_logprobs: torch.Tensor | None = None, *, recompute: bool = False
+    ) -> dict[str, torch.Tensor | float | int | str | None]:
+        """Return the policy's replay or logprob-recomputation inputs."""
+        model_type = SupportedModel(self.cfg.actor.model.model_type)
+        if model_type in {SupportedModel.OPENVLA, SupportedModel.OPENVLA_OFT} or (
+            model_type == SupportedModel.PI0_FAST and not recompute
+        ):
+            sampling = self.cfg.rollout.sampling_params
+            temperature = sampling.temperature_train
+            if model_type == SupportedModel.PI0_FAST and not sampling.do_sample:
+                temperature = 1.0
+            return {"temperature": temperature, "top_k": sampling.top_k}
+        if not recompute and (
+            self.replay_with_previous_logprobs
+            or model_type in _REPLAY_WITH_PREVIOUS_LOGPROBS
+        ):
+            return {"prev_logprobs": prev_logprobs}
+        return {}
+
+    def select_previous_logprobs(
+        self, output: dict[str, torch.Tensor], prev_logprobs: torch.Tensor
+    ) -> torch.Tensor:
+        """Use the replayed old density when supplied by the policy."""
+        if self.replay_with_previous_logprobs:
+            previous = output.get("prev_logprobs")
+            return prev_logprobs if previous is None else previous
+        if (
+            SupportedModel(self.cfg.actor.model.model_type)
+            in _REPLAY_WITH_PREVIOUS_LOGPROBS
+        ):
+            return output["prev_logprobs"]
+        return prev_logprobs
+
+    def __init__(self, cfg: DictConfig) -> None:
         Worker.__init__(self)
-        super().__init__(cfg.actor, self._world_size, self._rank)
+        self.initialize_training_engine(cfg, self._world_size, self._rank)
         self.cfg = cfg
         self._pool_env_names: list[str | None] = []
         self._env_group_name = cfg.env.group_name
@@ -114,6 +163,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         # stage_num: default to 2, use for pipeline rollout process
         self.stage_num = cfg.rollout.pipeline_stage_num
         self.enable_offload = self.cfg.actor.get("enable_offload", False)
+        self._gc_after_training = bool(self.cfg.actor.get("gc_after_training", True))
         self._opd_teacher_model = None
         self.entropy_op_type = self.cfg.algorithm.get("entropy_op_type", "torch")
         self._group_success_metrics: dict[str, float] = {}
@@ -195,21 +245,12 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         if needed, offload model parameters and optimizer states to CPU.
         """
         self.setup_model_and_optimizer()
+        if self.cfg.actor.get("compile_model", False):
+            self.compile_training_models()
 
         if self.enable_offload:
             self.offload_param_and_grad()
             self.offload_optimizer()
-
-    def model_provider_func(self) -> nn.Module:
-        model = get_model(self.cfg.actor.model)
-        if model is None:
-            model = super().model_provider_func()
-
-        if self.cfg.runner.get("ckpt_path", None):
-            model_dict = torch.load(self.cfg.runner.ckpt_path)
-            model.load_state_dict(model_dict)
-
-        return model
 
     def get_rollout_state_dict(self) -> dict:
         return self.get_model_state_dict(cpu_offload=False, full_state_dict=False)
@@ -276,7 +317,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         Args:
             input_channel: The input channel to read from.
         """
-        clear_memory(sync=False)
+        clear_memory(sync=False, run_gc=self._gc_after_training)
 
         trajectories: dict[str | None, list[Trajectory]] = defaultdict(list)
         for _ in range(self._rollout_geometry.shards_per_actor()):
@@ -721,14 +762,17 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         with torch.no_grad():
             for micro_batch in split_dict_to_chunk(flat_forward_inputs, num_chunks):
                 micro_batch = put_tensor_device(micro_batch, self.device)
-                with self.amp_context:
-                    teacher_output = teacher_model(
-                        forward_inputs=micro_batch,
-                        compute_logprobs=True,
-                        compute_entropy=False,
-                        compute_values=False,
-                        use_cache=False,
-                        **kwargs,
+                with self.forward_context():
+                    teacher_output = self.forward_model(
+                        {
+                            "forward_inputs": micro_batch,
+                            "compute_logprobs": True,
+                            "compute_entropy": False,
+                            "compute_values": False,
+                            "use_cache": False,
+                            **kwargs,
+                        },
+                        model=teacher_model,
                     )
                 teacher_logprobs.append(teacher_output["logprobs"].detach().cpu())
 
@@ -776,15 +820,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
 
         rollout_logprobs = batch["prev_logprobs"]
         rollout_size = rollout_logprobs.shape[0]
-        kwargs: dict[str, Any] = {}
-        if SupportedModel(self.cfg.actor.model.model_type) in [
-            SupportedModel.OPENVLA,
-            SupportedModel.OPENVLA_OFT,
-        ]:
-            kwargs = {
-                "temperature": self.cfg.rollout.sampling_params.temperature_train,
-                "top_k": self.cfg.rollout.sampling_params.top_k,
-            }
+        kwargs = self.get_forward_kwargs(recompute=True)
         if env_name is not None:
             kwargs["env_name"] = env_name
 
@@ -794,14 +830,16 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 batch, math.ceil(rollout_size / self.cfg.actor.micro_batch_size)
             ):
                 micro_batch = put_tensor_device(micro_batch, self.device)
-                with self.amp_context:
-                    output = self.model(
-                        forward_inputs=micro_batch["forward_inputs"],
-                        compute_logprobs=True,
-                        compute_entropy=False,
-                        compute_values=False,
-                        use_cache=False,
-                        **kwargs,
+                with self.forward_context():
+                    output = self.forward_model(
+                        {
+                            "forward_inputs": micro_batch["forward_inputs"],
+                            "compute_logprobs": True,
+                            "compute_entropy": False,
+                            "compute_values": False,
+                            "use_cache": False,
+                            **kwargs,
+                        }
                     )
                 recomputed_logprobs.append(output["logprobs"].detach().cpu())
 
@@ -812,10 +850,10 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             f"recomputed logprobs shape {recomputed_logprobs.shape} must match "
             f"rollout logprobs shape {rollout_logprobs.shape}."
         )
-        clear_memory()
+        clear_memory(run_gc=self._gc_after_training)
 
-        log_ratio = _reshape_recompute_logprob_gap(
-            recomputed_logprobs - rollout_logprobs, self.cfg
+        log_ratio = self.reshape_recompute_logprob_gap(
+            recomputed_logprobs - rollout_logprobs
         )
         loss_mask = batch.get("loss_mask", None)
         mask = None
@@ -921,9 +959,11 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             self.sft_iterator = iter(self.data_loader)
             observation, actions = next(self.sft_iterator)
 
-        sft_loss = self.model(
-            data=(observation, actions),
-            forward_type=ForwardType.SFT,
+        sft_loss = self.forward_model(
+            {
+                "data": (observation, actions),
+                "forward_type": ForwardType.SFT,
+            }
         )
         metrics_data["sft_loss"] = sft_loss.detach().item()
         total_loss = loss + self.sft_loss_weight * sft_loss
@@ -991,9 +1031,9 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 data = self.build_optimizer_step_metrics(grad_norm, lr_list)
                 append_to_dict(metrics, data)
         # put LR scheduler step here
-        self.lr_scheduler.step()
+        self.step_scheduler()
         self.optimizer.zero_grad()
-        clear_memory()
+        clear_memory(run_gc=self._gc_after_training)
         explained_variance_stats = pop_critic_explained_variance_stats(metrics)
         mean_metric_dict = {key: np.mean(value) for key, value in metrics.items()}
         mean_metric_dict = all_reduce_dict(
@@ -1032,148 +1072,124 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         if global_batch_rows is None:
             global_batch_rows = micro_batch_rows * self.gradient_accumulation
         micro_batch = put_tensor_device(micro_batch, self.device)
-        backward_ctx = self.before_micro_batch(self.model, is_last_micro_batch=is_last)
-        advantages = micro_batch["advantages"]
-        prev_logprobs = micro_batch["prev_logprobs"]
-        returns = micro_batch.get("returns", None)
-        prev_values = micro_batch.get("prev_values", None)
-        loss_mask = micro_batch.get("loss_mask", None)
-        loss_mask_ratio = micro_batch.get("loss_mask_ratio", None)
-        forward_inputs = micro_batch.get("forward_inputs", None)
+        with self.before_micro_batch(self.model, is_last_micro_batch=is_last):
+            advantages = micro_batch["advantages"]
+            prev_logprobs = micro_batch["prev_logprobs"]
+            returns = micro_batch.get("returns", None)
+            prev_values = micro_batch.get("prev_values", None)
+            loss_mask = micro_batch.get("loss_mask", None)
+            loss_mask_ratio = micro_batch.get("loss_mask_ratio", None)
+            forward_inputs = micro_batch.get("forward_inputs", None)
 
-        kwargs: dict[str, Any] = {}
-        if env_name is not None:
-            kwargs["env_name"] = env_name
-        if SupportedModel(self.cfg.actor.model.model_type) in [
-            SupportedModel.OPENVLA,
-            SupportedModel.OPENVLA_OFT,
-            SupportedModel.PI0_FAST,
-        ]:
-            temperature = self.cfg.rollout.sampling_params.temperature_train
-            if (
-                SupportedModel(self.cfg.actor.model.model_type)
-                == SupportedModel.PI0_FAST
-                and not self.cfg.rollout.sampling_params.do_sample
-            ):
-                temperature = 1.0
-            kwargs["temperature"] = temperature
-            kwargs["top_k"] = self.cfg.rollout.sampling_params.top_k
-        elif SupportedModel(self.cfg.actor.model.model_type) in [
-            SupportedModel.GR00T,
-            SupportedModel.GR00T_N1D6,
-            SupportedModel.GR00T_N1D7,
-            SupportedModel.ABOT_M0,
-        ]:
-            kwargs["prev_logprobs"] = prev_logprobs
+            kwargs = self.get_forward_kwargs(prev_logprobs)
+            if env_name is not None:
+                kwargs["env_name"] = env_name
 
-        compute_values = self.cfg.algorithm.adv_type == "gae"
-        compute_entropy = (
-            self.cfg.algorithm.entropy_bonus > 0
-            or self.cfg.algorithm.get("log_entropy_metrics", False)
-        )
-        with self.amp_context:
-            output_dict = self.model(
-                forward_inputs=forward_inputs,
-                compute_logprobs=True,
-                compute_entropy=compute_entropy,
-                compute_values=compute_values,
-                use_cache=False,
-                **kwargs,
+            compute_values = self.cfg.algorithm.adv_type == "gae"
+            compute_entropy = (
+                self.cfg.algorithm.entropy_bonus > 0
+                or self.cfg.algorithm.get("log_entropy_metrics", False)
             )
-
-        if SupportedModel(self.cfg.actor.model.model_type) in [
-            SupportedModel.GR00T,
-            SupportedModel.GR00T_N1D6,
-            SupportedModel.GR00T_N1D7,
-            SupportedModel.ABOT_M0,
-        ]:
-            prev_logprobs = output_dict["prev_logprobs"]
-
-        rollout_logprobs = (
-            micro_batch["rollout_logprobs"]
-            if self.cfg.algorithm.get("importance_sampling_fix", False)
-            else None
-        )
-        loss_kwargs = build_policy_loss_kwargs(
-            task_type=self.cfg.runner.task_type,
-            algorithm_cfg=self.cfg.algorithm,
-            logprobs=output_dict["logprobs"],
-            old_logprobs=prev_logprobs,
-            advantages=advantages,
-            loss_mask=loss_mask,
-            rollout_logprobs=rollout_logprobs,
-            fast_path_zero_loss_mask=False,
-            logprob_type=self.cfg.algorithm.logprob_type,
-            reward_type=self.cfg.algorithm.reward_type,
-            single_action_dim=self.cfg.actor.model.get("action_dim", 7),
-            values=output_dict.get("values", None),
-            returns=returns,
-            prev_values=prev_values,
-            value_clip=self.cfg.algorithm.get("value_clip", None),
-            huber_delta=self.cfg.algorithm.get("huber_delta", None),
-            loss_mask_ratio=loss_mask_ratio,
-            critic_warmup=self.optimizer_steps < self.critic_warmup_steps,
-            logprob_mask=output_dict.get("logprob_mask", None),
-            log_logprob_diagnostics=self.cfg.algorithm.get(
-                "log_logprob_diagnostics", False
-            ),
-        )
-
-        loss, metrics_data = policy_loss(**loss_kwargs)
-        entropy_loss = torch.tensor(0.0, device=Worker.torch_platform.current_device())
-        if compute_entropy and not loss_kwargs["critic_warmup"]:
-            entropy = output_dict.get("entropy", None)
-            if entropy is not None and self.cfg.algorithm.entropy_bonus <= 0:
-                entropy = entropy.detach()
-            if entropy is not None:
-                entropy_mask = loss_mask
-                logprob_mask = output_dict.get("logprob_mask", None)
-                if logprob_mask is not None:
-                    entropy_mask = logprob_mask.to(dtype=torch.bool)
-                    if loss_mask is not None:
-                        env_mask = loss_mask.to(
-                            device=entropy_mask.device, dtype=torch.bool
-                        )
-                        while env_mask.ndim > 1 and env_mask.shape[-1] == 1:
-                            env_mask = env_mask.squeeze(-1)
-                        while env_mask.ndim < entropy_mask.ndim:
-                            env_mask = env_mask.unsqueeze(-1)
-                        entropy_mask = entropy_mask & env_mask
-                entropy_loss = compute_entropy_loss(
-                    entropy,
-                    entropy_type=self.cfg.algorithm.entropy_type,
-                    loss_mask=entropy_mask,
-                    action_dim=self.cfg.actor.model.get("action_dim", 7),
-                    batch_size=output_dict["logprobs"].shape[0],
+            with self.forward_context():
+                output_dict = self.forward_model(
+                    {
+                        "forward_inputs": forward_inputs,
+                        "compute_logprobs": True,
+                        "compute_entropy": compute_entropy,
+                        "compute_values": compute_values,
+                        "use_cache": False,
+                        **kwargs,
+                    }
                 )
-                if self.cfg.algorithm.entropy_bonus > 0:
-                    loss -= self.cfg.algorithm.entropy_bonus * entropy_loss
-        metrics_data["actor/entropy_loss"] = entropy_loss.detach().item()
-        if compute_entropy:
-            metrics_data["actor/entropy"] = entropy_loss.detach().item()
-            metrics_data["actor/entropy_bonus_term"] = (
-                self.cfg.algorithm.entropy_bonus * entropy_loss.detach().item()
+            prev_logprobs = self.select_previous_logprobs(output_dict, prev_logprobs)
+
+            rollout_logprobs = (
+                micro_batch["rollout_logprobs"]
+                if self.cfg.algorithm.get("importance_sampling_fix", False)
+                else None
+            )
+            loss_kwargs = build_policy_loss_kwargs(
+                task_type=self.cfg.runner.task_type,
+                algorithm_cfg=self.cfg.algorithm,
+                logprobs=output_dict["logprobs"],
+                old_logprobs=prev_logprobs,
+                advantages=advantages,
+                loss_mask=loss_mask,
+                rollout_logprobs=rollout_logprobs,
+                fast_path_zero_loss_mask=False,
+                logprob_type=self.cfg.algorithm.logprob_type,
+                reward_type=self.cfg.algorithm.reward_type,
+                single_action_dim=self.cfg.actor.model.get("action_dim", 7),
+                values=output_dict.get("values", None),
+                returns=returns,
+                prev_values=prev_values,
+                value_clip=self.cfg.algorithm.get("value_clip", None),
+                huber_delta=self.cfg.algorithm.get("huber_delta", None),
+                loss_mask_ratio=loss_mask_ratio,
+                critic_warmup=self.optimizer_steps < self.critic_warmup_steps,
+                logprob_mask=output_dict.get("logprob_mask", None),
+                log_logprob_diagnostics=self.cfg.algorithm.get(
+                    "log_logprob_diagnostics", False
+                ),
             )
 
-        if self.enable_sft_co_train:
-            loss = self._train_sft_epoch(metrics_data, loss)
+            loss, metrics_data = policy_loss(**loss_kwargs)
+            entropy_loss = torch.tensor(
+                0.0, device=Worker.torch_platform.current_device()
+            )
+            if compute_entropy and not loss_kwargs["critic_warmup"]:
+                entropy = output_dict.get("entropy", None)
+                if entropy is not None and self.cfg.algorithm.entropy_bonus <= 0:
+                    entropy = entropy.detach()
+                if entropy is not None:
+                    entropy_mask = loss_mask
+                    logprob_mask = output_dict.get("logprob_mask", None)
+                    if logprob_mask is not None:
+                        entropy_mask = logprob_mask.to(dtype=torch.bool)
+                        if loss_mask is not None:
+                            env_mask = loss_mask.to(
+                                device=entropy_mask.device, dtype=torch.bool
+                            )
+                            while env_mask.ndim > 1 and env_mask.shape[-1] == 1:
+                                env_mask = env_mask.squeeze(-1)
+                            while env_mask.ndim < entropy_mask.ndim:
+                                env_mask = env_mask.unsqueeze(-1)
+                            entropy_mask = entropy_mask & env_mask
+                    entropy_loss = compute_entropy_loss(
+                        entropy,
+                        entropy_type=self.cfg.algorithm.entropy_type,
+                        loss_mask=entropy_mask,
+                        action_dim=self.cfg.actor.model.get("action_dim", 7),
+                        batch_size=output_dict["logprobs"].shape[0],
+                    )
+                    if self.cfg.algorithm.entropy_bonus > 0:
+                        loss -= self.cfg.algorithm.entropy_bonus * entropy_loss
+            metrics_data["actor/entropy_loss"] = entropy_loss.detach().item()
+            if compute_entropy:
+                metrics_data["actor/entropy"] = entropy_loss.detach().item()
+                metrics_data["actor/entropy_bonus_term"] = (
+                    self.cfg.algorithm.entropy_bonus * entropy_loss.detach().item()
+                )
 
-        # The loss is this micro-batch's mean; dividing by its share of the global
-        # batch makes the accumulated gradient the global batch's mean.
-        loss /= global_batch_rows / micro_batch_rows
-        with backward_ctx:
-            self.grad_scaler.scale(loss).backward()
+            if self.enable_sft_co_train:
+                loss = self._train_sft_epoch(metrics_data, loss)
 
-        metrics_data["actor/total_loss"] = loss.detach().item()
-        append_to_dict(metrics, metrics_data)
+            # The loss is this micro-batch's mean; dividing by its share of the global
+            # batch makes the accumulated gradient the global batch's mean.
+            loss /= global_batch_rows / micro_batch_rows
+            self.backward(loss)
+
+            metrics_data["actor/total_loss"] = loss.detach().item()
+            append_to_dict(metrics, metrics_data)
 
     def set_global_step(self, global_step: int) -> None:
         """
         Set the global step for the model, if needed.
         """
         self.version = global_step
-        if hasattr(self.model, "set_global_step"):
-            self.model.set_global_step(global_step)
+        policy_model = self.get_policy_model()
+        if hasattr(policy_model, "set_global_step"):
+            policy_model.set_global_step(global_step)
 
     def finish_global_batch(self, metrics: dict[str, list[float]]) -> None:
         self.torch_platform.empty_cache()
@@ -1181,3 +1197,50 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         self.optimizer.zero_grad()
         metric_data = self.build_optimizer_step_metrics(grad_norm, lr_list)
         append_to_dict(metrics, metric_data)
+
+
+class EmbodiedFSDPActor(EmbodiedActorMethods, FSDPModelManager, Worker):
+    def initialize_training_engine(
+        self, cfg: DictConfig, world_size: int, rank: int
+    ) -> None:
+        """Initialize native FSDP state from the actor config."""
+        FSDPModelManager.__init__(self, cfg.actor, world_size, rank)
+
+    def forward_model(
+        self, arguments: dict[str, ForwardArgument], *, model: nn.Module | None = None
+    ) -> ForwardResult:
+        """Run a forward pass on the selected native policy."""
+        policy_model = self.model if model is None else model
+        return policy_model(**arguments)
+
+    def compile_training_models(self) -> None:
+        """Compile the native actor's training policy."""
+        if not compile_policy_blocks(self.get_policy_model(), role="actor"):
+            self.model = torch.compile(self.model, mode="default")
+
+    def step_scheduler(self) -> None:
+        """Advance the native scheduler at the algorithm's update boundary."""
+        self.lr_scheduler.step()
+
+    def forward_context(self) -> AbstractContextManager[None]:
+        """Return the native forward precision context."""
+        return self.amp_context
+
+    def backward(self, loss: torch.Tensor) -> None:
+        """Backpropagate through the native gradient scaler."""
+        self.grad_scaler.scale(loss).backward()
+
+    def get_policy_model(self) -> nn.Module:
+        """Return the policy that owns model-specific training hooks."""
+        return self.model
+
+    def model_provider_func(self) -> nn.Module:
+        model = get_model(self.cfg.actor.model)
+        if model is None:
+            model = FSDPModelManager.model_provider_func(self)
+
+        if self.cfg.runner.get("ckpt_path", None):
+            model_dict = torch.load(self.cfg.runner.ckpt_path)
+            model.load_state_dict(model_dict)
+
+        return model

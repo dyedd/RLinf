@@ -14,12 +14,14 @@
 
 
 import os
-from typing import Optional
+from contextlib import AbstractContextManager, nullcontext
+from typing import Literal, Optional
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 from omegaconf import DictConfig
+from torch import nn
 from torch.utils.data import DataLoader
 
 from rlinf.config import SupportedModel
@@ -33,6 +35,7 @@ from rlinf.data.storage.replay import (
 from rlinf.models.embodiment.base_policy import ForwardType
 from rlinf.models.embodiment.modules.entropy_tunning import EntropyTemperature
 from rlinf.scheduler import Worker
+from rlinf.scheduler.worker.worker import WorkerMeta
 from rlinf.utils import drq
 from rlinf.utils.distributed import all_reduce_dict
 from rlinf.utils.metric_utils import (
@@ -54,7 +57,7 @@ def _openpi_is_dsrl(cfg: DictConfig) -> bool:
     return str(openpi_cfg.get("task", "")).lower() == "dsrl"
 
 
-class EmbodiedSACFSDPPolicy(EmbodiedFSDPActor):
+class SACMethods(metaclass=WorkerMeta):
     def __init__(self, cfg: DictConfig):
         super().__init__(cfg)
 
@@ -77,104 +80,7 @@ class EmbodiedSACFSDPPolicy(EmbodiedFSDPActor):
             self.offload_param_and_grad()
             self.offload_optimizer()
         if self.cfg.actor.get("compile_model", False):
-            self.model = torch.compile(
-                self.model, mode="default"
-            )  # max-autotune-no-cudagraphs
-            self.target_model = torch.compile(self.target_model, mode="default")
-
-    def setup_model_and_optimizer(self, initialize_target=False) -> None:
-        """Setup model, lr_scheduler, optimizer and grad_scaler."""
-        """Add initializing target model logic."""
-        module = self.model_provider_func()
-        if initialize_target:
-            target_module = self.model_provider_func()
-
-        # Enable gradient checkpointing if configured
-        if self.cfg.actor.model.get("gradient_checkpointing", False):
-            self.logger.info("[FSDP] Enabling gradient checkpointing")
-            module.gradient_checkpointing_enable()
-            if initialize_target:
-                target_module.gradient_checkpointing_enable()
-        else:
-            self.logger.info("[FSDP] Gradient checkpointing is disabled")
-
-        # Record the original trainable parameter names before FSDP wrapping.
-        # Persistent buffer names are also recorded for selective weight syncing.
-        self.param_names_need_sync = collect_param_names_need_sync(module)
-
-        # build model, optimizer, lr_scheduler, grad_scaler
-        self.model = self._strategy.wrap_model(
-            model=module, device_mesh=self._device_mesh
-        )
-        # When precision is null (e.g. Pi0), detect actual dtype from wrapped model
-        if self.torch_dtype is None:
-            self.torch_dtype = next(self.model.parameters()).dtype
-        if initialize_target:
-            self.target_model = self._strategy.wrap_model(
-                model=target_module, device_mesh=self._device_mesh
-            )
-            self.target_model.requires_grad_(False)
-            self.target_model_initialized = True
-
-        self.use_dsrl = _openpi_is_dsrl(self.cfg)
-        use_dsrl = self.use_dsrl
-        if use_dsrl:
-            # DSRL: separate actor/critic encoders into different optimizer groups
-            param_filters = {
-                "critic": ["critic_image_encoder", "critic_state_encoder", "q_head"]
-            }
-        else:
-            param_filters = {"critic": ["encoders", "encoder", "q_head", "state_proj"]}
-        filtered_optim_config = {"critic": self.cfg.actor.critic_optim}
-        optimizers = self.build_optimizers(
-            model=self.model,
-            main_optim_config=self.cfg.actor.optim,
-            param_filters=param_filters,
-            filtered_optim_config=filtered_optim_config,
-        )
-        self.optimizer = optimizers[0]
-        self.qf_optimizer = optimizers[1]
-
-        # SAC alpha
-        # Initialize temperature parameter for automatic entropy tuning
-        alpha_type = self.cfg.algorithm.entropy_tuning.get(
-            "alpha_type", "softplus"
-        )  # supported type: ["softplus","exp","fixed_alpha"]
-        self.entropy_temp = EntropyTemperature(
-            initial_alpha=self.cfg.algorithm.entropy_tuning.get("initial_alpha", 0.01),
-            alpha_type=alpha_type,
-            device=self.device,
-            dtype=self.torch_dtype,
-            num_temperatures=len(self._rollout_geometry.layout.specs),
-        )
-        if alpha_type != "fixed_alpha":
-            self.target_entropy = self.cfg.algorithm.entropy_tuning.get(
-                "target_entropy",
-                -self.cfg.actor.model.action_dim,
-            )
-
-            self.alpha_optimizer = torch.optim.Adam(
-                self.entropy_temp.parameters(),
-                lr=self.cfg.algorithm.entropy_tuning.optim.lr,
-            )
-
-        self.build_lr_schedulers()
-
-        self.grad_scaler = self.build_grad_scaler(
-            self.cfg.actor.fsdp_config.grad_scaler
-        )
-
-    def build_lr_schedulers(self):
-        self.lr_scheduler = self.build_lr_scheduler(
-            self.optimizer, self.cfg.actor.optim
-        )
-        self.qf_lr_scheduler = self.build_lr_scheduler(
-            self.qf_optimizer, self.cfg.actor.critic_optim
-        )
-        if self.alpha_optimizer is not None:
-            self.alpha_lr_scheduler = self.build_lr_scheduler(
-                self.alpha_optimizer, self.cfg.algorithm.entropy_tuning.optim
-            )
+            self.compile_training_models()
 
     def setup_sac_components(self):
         """Initialize SAC-specific components"""
@@ -387,20 +293,23 @@ class EmbodiedSACFSDPPolicy(EmbodiedFSDPActor):
                 )
             if use_dsrl:
                 kwargs["train"] = True
-            next_state_actions, next_state_log_pi, shared_feature = self.model(
-                forward_type=ForwardType.SAC, obs=next_obs, **kwargs
+            next_state_actions, next_state_log_pi, shared_feature = self.forward_model(
+                {"forward_type": ForwardType.SAC, "obs": next_obs, **kwargs}
             )
             if next_state_log_pi.ndim == 1:
                 next_state_log_pi = next_state_log_pi.unsqueeze(-1)
             next_state_log_pi = next_state_log_pi.sum(dim=-1, keepdim=True)
             if not use_crossq:
                 dsrl_kwargs = {"train": True} if use_dsrl else {}
-                all_qf_next_target = self.target_model(
-                    forward_type=ForwardType.SAC_Q,
-                    obs=next_obs,
-                    actions=next_state_actions,
-                    shared_feature=None,
-                    **dsrl_kwargs,
+                all_qf_next_target = self.forward_model(
+                    {
+                        "forward_type": ForwardType.SAC_Q,
+                        "obs": next_obs,
+                        "actions": next_state_actions,
+                        "shared_feature": None,
+                        **dsrl_kwargs,
+                    },
+                    model=self.target_model,
                 )
                 if self.critic_subsample_size > 0:
                     sample_idx = torch.randint(
@@ -446,19 +355,23 @@ class EmbodiedSACFSDPPolicy(EmbodiedFSDPActor):
 
         if not use_crossq:
             dsrl_kwargs = {"train": True} if use_dsrl else {}
-            all_data_q_values = self.model(
-                forward_type=ForwardType.SAC_Q,
-                obs=curr_obs,
-                actions=actions,
-                **dsrl_kwargs,
+            all_data_q_values = self.forward_model(
+                {
+                    "forward_type": ForwardType.SAC_Q,
+                    "obs": curr_obs,
+                    "actions": actions,
+                    **dsrl_kwargs,
+                }
             )
         else:
-            all_data_q_values, all_qf_next = self.model(
-                forward_type=ForwardType.CROSSQ_Q,
-                obs=curr_obs,
-                actions=actions,
-                next_obs=next_obs,
-                next_actions=next_state_actions,
+            all_data_q_values, all_qf_next = self.forward_model(
+                {
+                    "forward_type": ForwardType.CROSSQ_Q,
+                    "obs": curr_obs,
+                    "actions": actions,
+                    "next_obs": next_obs,
+                    "next_actions": next_state_actions,
+                }
             )
 
             all_qf_next = all_qf_next.detach()
@@ -506,31 +419,35 @@ class EmbodiedSACFSDPPolicy(EmbodiedFSDPActor):
             kwargs["temperature"] = self.cfg.rollout.sampling_params.temperature_train
         if self.use_dsrl:
             kwargs["train"] = True
-        pi, log_pi, shared_feature = self.model(
-            forward_type=ForwardType.SAC, obs=curr_obs, **kwargs
+        pi, log_pi, shared_feature = self.forward_model(
+            {"forward_type": ForwardType.SAC, "obs": curr_obs, **kwargs}
         )
         if log_pi.ndim == 1:
             log_pi = log_pi.unsqueeze(-1)
         log_pi = log_pi.sum(dim=-1, keepdim=True)  # sum over the chunk dimension
         if not use_crossq:
             dsrl_kwargs = {"train": True} if self.use_dsrl else {}
-            all_qf_pi = self.model(
-                forward_type=ForwardType.SAC_Q,
-                obs=curr_obs,
-                actions=pi,
-                shared_feature=None,
-                detach_encoder=True,
-                **dsrl_kwargs,
+            all_qf_pi = self.forward_model(
+                {
+                    "forward_type": ForwardType.SAC_Q,
+                    "obs": curr_obs,
+                    "actions": pi,
+                    "shared_feature": None,
+                    "detach_encoder": True,
+                    **dsrl_kwargs,
+                }
             )
         else:
-            all_qf_pi, _ = self.model(
-                forward_type=ForwardType.CROSSQ_Q,
-                obs=curr_obs,
-                actions=pi,
-                next_obs=None,
-                next_actions=None,
-                shared_feature=None,
-                detach_encoder=True,
+            all_qf_pi, _ = self.forward_model(
+                {
+                    "forward_type": ForwardType.CROSSQ_Q,
+                    "obs": curr_obs,
+                    "actions": pi,
+                    "next_obs": None,
+                    "next_actions": None,
+                    "shared_feature": None,
+                    "detach_encoder": True,
+                }
             )
         metrics = {
             f"q_value_{q_id}": all_qf_pi[..., q_id].mean().item()
@@ -558,8 +475,8 @@ class EmbodiedSACFSDPPolicy(EmbodiedFSDPActor):
                 )
             if self.use_dsrl:
                 kwargs["train"] = True
-            _, log_pi, _ = self.model(
-                forward_type=ForwardType.SAC, obs=curr_obs, **kwargs
+            _, log_pi, _ = self.forward_model(
+                {"forward_type": ForwardType.SAC, "obs": curr_obs, **kwargs}
             )
             if log_pi.ndim == 1:
                 log_pi = log_pi.unsqueeze(-1)
@@ -595,21 +512,20 @@ class EmbodiedSACFSDPPolicy(EmbodiedFSDPActor):
         self.qf_optimizer.zero_grad()
         gbs_critic_loss = []
         all_critic_metrics = {}
-        for batch in train_micro_batch_list:
-            critic_loss, critic_metrics = self.forward_critic(batch)
-            critic_loss = critic_loss / self.gradient_accumulation
-            critic_loss.backward()
+        for micro_batch_index, batch in enumerate(train_micro_batch_list, start=1):
+            with self.before_micro_batch(
+                self.model,
+                is_last_micro_batch=micro_batch_index == self.gradient_accumulation,
+            ):
+                critic_loss, critic_metrics = self.forward_critic(batch)
+                critic_loss = critic_loss / self.gradient_accumulation
+                self.backward(critic_loss)
             gbs_critic_loss.append(critic_loss.item() * self.gradient_accumulation)
             append_to_dict(all_critic_metrics, critic_metrics)
         all_critic_metrics = {
             f"critic/{key}": np.mean(value) for key, value in all_critic_metrics.items()
         }
-        qf_grad_norm = self.clip_optimizer_grad_norm(
-            self.qf_optimizer, self.cfg.actor.critic_optim.clip_grad
-        )
-
-        self.qf_optimizer.step()
-        self.qf_lr_scheduler.step()
+        qf_grad_norm = self.sac_optimizer_step("critic")
 
         metrics_data = {
             "sac/critic_loss": np.mean(gbs_critic_loss),
@@ -625,10 +541,14 @@ class EmbodiedSACFSDPPolicy(EmbodiedFSDPActor):
             gbs_actor_loss = []
             gbs_entropy = []
             all_actor_metrics = {}
-            for batch in train_micro_batch_list:
-                actor_loss, entropy, q_metrics = self.forward_actor(batch)
-                actor_loss = actor_loss / self.gradient_accumulation
-                actor_loss.backward()
+            for micro_batch_index, batch in enumerate(train_micro_batch_list, start=1):
+                with self.before_micro_batch(
+                    self.model,
+                    is_last_micro_batch=micro_batch_index == self.gradient_accumulation,
+                ):
+                    actor_loss, entropy, q_metrics = self.forward_actor(batch)
+                    actor_loss = actor_loss / self.gradient_accumulation
+                    self.backward(actor_loss)
                 gbs_actor_loss.append(actor_loss.item() * self.gradient_accumulation)
                 gbs_entropy.append(entropy.item())
                 append_to_dict(all_actor_metrics, q_metrics)
@@ -636,11 +556,7 @@ class EmbodiedSACFSDPPolicy(EmbodiedFSDPActor):
                 f"actor/{key}": np.mean(value)
                 for key, value in all_actor_metrics.items()
             }
-            actor_grad_norm = self.clip_optimizer_grad_norm(
-                self.optimizer, self.cfg.actor.optim.clip_grad
-            )
-            self.optimizer.step()
-            self.lr_scheduler.step()
+            actor_grad_norm = self.sac_optimizer_step("actor")
 
             # Update temperature parameter if using automatic entropy tuning
             gbs_alpha_loss = [0]
@@ -650,19 +566,14 @@ class EmbodiedSACFSDPPolicy(EmbodiedFSDPActor):
                 gbs_alpha_loss = []
                 for batch in train_micro_batch_list:
                     alpha_loss = self.forward_alpha(batch) / self.gradient_accumulation
-                    alpha_loss.backward()
+                    self.backward(alpha_loss)
                     gbs_alpha_loss.append(
                         alpha_loss.item() * self.gradient_accumulation
                     )
                 torch.distributed.all_reduce(
                     self.entropy_temp.base_alpha.grad, op=torch.distributed.ReduceOp.AVG
                 )
-                alpha_grad_norm = torch.nn.utils.clip_grad_norm_(
-                    self.entropy_temp.base_alpha,
-                    self.cfg.algorithm.entropy_tuning.optim.clip_grad,
-                )
-                self.alpha_optimizer.step()
-                self.alpha_lr_scheduler.step()
+                alpha_grad_norm = self.sac_optimizer_step("alpha")
 
             # Collect metrics
             metrics_data.update(
@@ -796,6 +707,146 @@ class EmbodiedSACFSDPPolicy(EmbodiedFSDPActor):
         This method is kept for compatibility but returns empty metrics.
         """
         return {}
+
+
+class EmbodiedSACFSDPPolicy(SACMethods, EmbodiedFSDPActor):
+    def compile_training_models(self) -> None:
+        """Compile the native SAC learner and target policies."""
+        self.model = torch.compile(
+            self.model, mode="default"
+        )  # max-autotune-no-cudagraphs
+        self.target_model = torch.compile(self.target_model, mode="default")
+
+    def before_micro_batch(
+        self, model: nn.Module, is_last_micro_batch: bool
+    ) -> AbstractContextManager[None]:
+        """Synchronize native SAC gradients on every micro-batch."""
+        return nullcontext()
+
+    def backward(self, loss: torch.Tensor) -> None:
+        """Backpropagate the native SAC objective without scaling."""
+        loss.backward()
+
+    def sac_optimizer_step(
+        self, component: Literal["actor", "critic", "alpha"]
+    ) -> torch.Tensor:
+        """Clip and step one native SAC optimizer and its scheduler."""
+        if component == "critic":
+            gradient_norm = self.clip_optimizer_grad_norm(
+                self.qf_optimizer, self.cfg.actor.critic_optim.clip_grad
+            )
+            optimizer = self.qf_optimizer
+            scheduler = self.qf_lr_scheduler
+        elif component == "actor":
+            gradient_norm = self.clip_optimizer_grad_norm(
+                self.optimizer, self.cfg.actor.optim.clip_grad
+            )
+            optimizer = self.optimizer
+            scheduler = self.lr_scheduler
+        else:
+            gradient_norm = torch.nn.utils.clip_grad_norm_(
+                self.entropy_temp.base_alpha,
+                self.cfg.algorithm.entropy_tuning.optim.clip_grad,
+            )
+            optimizer = self.alpha_optimizer
+            scheduler = self.alpha_lr_scheduler
+        optimizer.step()
+        scheduler.step()
+        return gradient_norm
+
+    def setup_model_and_optimizer(self, initialize_target=False) -> None:
+        """Setup model, lr_scheduler, optimizer and grad_scaler."""
+        """Add initializing target model logic."""
+        module = self.model_provider_func()
+        if initialize_target:
+            target_module = self.model_provider_func()
+
+        # Enable gradient checkpointing if configured
+        if self.cfg.actor.model.get("gradient_checkpointing", False):
+            self.logger.info("[FSDP] Enabling gradient checkpointing")
+            module.gradient_checkpointing_enable()
+            if initialize_target:
+                target_module.gradient_checkpointing_enable()
+        else:
+            self.logger.info("[FSDP] Gradient checkpointing is disabled")
+
+        # Record the original trainable parameter names before FSDP wrapping.
+        # Persistent buffer names are also recorded for selective weight syncing.
+        self.param_names_need_sync = collect_param_names_need_sync(module)
+
+        # build model, optimizer, lr_scheduler, grad_scaler
+        self.model = self._strategy.wrap_model(
+            model=module, device_mesh=self._device_mesh
+        )
+        # When precision is null (e.g. Pi0), detect actual dtype from wrapped model
+        if self.torch_dtype is None:
+            self.torch_dtype = next(self.model.parameters()).dtype
+        if initialize_target:
+            self.target_model = self._strategy.wrap_model(
+                model=target_module, device_mesh=self._device_mesh
+            )
+            self.target_model.requires_grad_(False)
+            self.target_model_initialized = True
+
+        self.use_dsrl = _openpi_is_dsrl(self.cfg)
+        use_dsrl = self.use_dsrl
+        if use_dsrl:
+            # DSRL: separate actor/critic encoders into different optimizer groups
+            param_filters = {
+                "critic": ["critic_image_encoder", "critic_state_encoder", "q_head"]
+            }
+        else:
+            param_filters = {"critic": ["encoders", "encoder", "q_head", "state_proj"]}
+        filtered_optim_config = {"critic": self.cfg.actor.critic_optim}
+        optimizers = self.build_optimizers(
+            model=self.model,
+            main_optim_config=self.cfg.actor.optim,
+            param_filters=param_filters,
+            filtered_optim_config=filtered_optim_config,
+        )
+        self.optimizer = optimizers[0]
+        self.qf_optimizer = optimizers[1]
+
+        # SAC alpha
+        # Initialize temperature parameter for automatic entropy tuning
+        alpha_type = self.cfg.algorithm.entropy_tuning.get(
+            "alpha_type", "softplus"
+        )  # supported type: ["softplus","exp","fixed_alpha"]
+        self.entropy_temp = EntropyTemperature(
+            initial_alpha=self.cfg.algorithm.entropy_tuning.get("initial_alpha", 0.01),
+            alpha_type=alpha_type,
+            device=self.device,
+            dtype=self.torch_dtype,
+            num_temperatures=len(self._rollout_geometry.layout.specs),
+        )
+        if alpha_type != "fixed_alpha":
+            self.target_entropy = self.cfg.algorithm.entropy_tuning.get(
+                "target_entropy",
+                -self.cfg.actor.model.action_dim,
+            )
+
+            self.alpha_optimizer = torch.optim.Adam(
+                self.entropy_temp.parameters(),
+                lr=self.cfg.algorithm.entropy_tuning.optim.lr,
+            )
+
+        self.build_lr_schedulers()
+
+        self.grad_scaler = self.build_grad_scaler(
+            self.cfg.actor.fsdp_config.grad_scaler
+        )
+
+    def build_lr_schedulers(self):
+        self.lr_scheduler = self.build_lr_scheduler(
+            self.optimizer, self.cfg.actor.optim
+        )
+        self.qf_lr_scheduler = self.build_lr_scheduler(
+            self.qf_optimizer, self.cfg.actor.critic_optim
+        )
+        if self.alpha_optimizer is not None:
+            self.alpha_lr_scheduler = self.build_lr_scheduler(
+                self.alpha_optimizer, self.cfg.algorithm.entropy_tuning.optim
+            )
 
     def save_checkpoint(self, save_base_path, step):
         if self.is_weight_offloaded:

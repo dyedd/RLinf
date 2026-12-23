@@ -20,11 +20,12 @@ import time
 import torch
 
 from rlinf.scheduler import Worker
+from rlinf.scheduler.worker.worker import WorkerMeta
 from rlinf.utils.metric_utils import append_to_dict
 from rlinf.workers.actor.fsdp_dagger_policy_worker import EmbodiedDAGGERFSDPPolicy
 
 
-class AsyncEmbodiedDAGGERFSDPPolicy(EmbodiedDAGGERFSDPPolicy):
+class AsyncDAggerMethods(metaclass=WorkerMeta):
     should_stop = False
 
     async def recv_rollout_trajectories(self, input_channel):
@@ -158,3 +159,7 @@ class AsyncEmbodiedDAGGERFSDPPolicy(EmbodiedDAGGERFSDPPolicy):
         lerobot_thread = getattr(self, "_recv_lerobot_thread", None)
         if lerobot_thread is not None and lerobot_thread.is_alive():
             await asyncio.to_thread(lerobot_thread.join, 5)
+
+
+class AsyncEmbodiedDAGGERFSDPPolicy(AsyncDAggerMethods, EmbodiedDAGGERFSDPPolicy):
+    pass

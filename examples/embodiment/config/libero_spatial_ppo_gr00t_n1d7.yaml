@@ -4,6 +4,7 @@ defaults:
   - model/gr00t_n1d7@actor.model
   - hybrid_engines/fsdp@actor.fsdp_config
   - weight_syncer/patch_syncer@weight_syncer
+  - _self_
   - override hydra/job_logging: stdout
 
 hydra:
@@ -104,6 +105,9 @@ env:
 
 rollout:
   group_name: "RolloutGroup"
+  enable_torch_compile: True
+  torch_compile_mode: default
+  gc_after_weight_sync: False
   rollout_backend: "huggingface"
   enable_offload: True
   pipeline_stage_num: 1
@@ -113,8 +117,17 @@ rollout:
     backbone_model_path: /path/to/Cosmos-Reason2-2B
     precision: ${actor.model.precision}
 
+weight_syncer:
+  patch:
+    snapshot_device: cuda
+    init_sync:
+      enabled: True
+      prefixes: null
+
 actor:
   group_name: "ActorGroup"
+  compile_model: True
+  gc_after_training: False
   training_backend: "fsdp"
   micro_batch_size: 2
   global_batch_size: 32
@@ -140,11 +153,13 @@ actor:
     weight_decay: 0.01
     clip_grad: 1.0
     critic_warmup_steps: 0
-  
+    use_fp32_master_params: False
+
   fsdp_config:
-    strategy: "fsdp"
+    strategy: "fsdp2"
     sharding_strategy: "full_shard"
-    gradient_checkpointing: True
+    reshard_after_forward: False
+    gradient_checkpointing: False
     use_orig_params: True
     mixed_precision:
       param_dtype: ${actor.model.precision}

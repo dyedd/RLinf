@@ -450,7 +450,10 @@ class CPUSnapshotPatchBuilder(PatchBuilder):
         # empty patch for it, because this rank does not really
         # send.
         if self.snapshot is None:
-            if set(state_dict.keys()) != set(self.ordered_keys):
+            state_keys = set(state_dict.keys())
+            if not state_keys.issubset(self.ordered_keys) or not set(
+                self.param_names_need_sync
+            ).issubset(state_keys):
                 raise ValueError("State dict keys do not match snapshot keys")
             for key in self.param_names_need_sync:
                 _ = materialize_tensor(state_dict[key])
@@ -462,7 +465,10 @@ class CPUSnapshotPatchBuilder(PatchBuilder):
                 )
             )
 
-        if set(state_dict.keys()) != set(self.ordered_keys):
+        state_keys = set(state_dict.keys())
+        if not state_keys.issubset(self.ordered_keys) or not set(
+            self.param_names_need_sync
+        ).issubset(state_keys):
             raise ValueError("State dict keys do not match snapshot keys")
 
         ordinals: list[torch.Tensor] = []
@@ -658,7 +664,10 @@ class GPUSnapshotPatchBuilder(PatchBuilder):
         # empty patch for it, because this rank does not really
         # send.
         if self.snapshot is None:
-            if set(state_dict.keys()) != set(self.ordered_keys):
+            state_keys = set(state_dict.keys())
+            if not state_keys.issubset(self.ordered_keys) or not set(
+                self.param_names_need_sync
+            ).issubset(state_keys):
                 raise ValueError("State dict keys do not match snapshot keys")
             for param_name in self.param_names_need_sync:
                 _ = materialize_tensor(state_dict[param_name])
@@ -670,7 +679,10 @@ class GPUSnapshotPatchBuilder(PatchBuilder):
                 )
             )
 
-        if set(state_dict.keys()) != set(self.ordered_keys):
+        state_keys = set(state_dict.keys())
+        if not state_keys.issubset(self.ordered_keys) or not set(
+            self.param_names_need_sync
+        ).issubset(state_keys):
             raise ValueError("State dict keys do not match snapshot keys")
 
         ordinals: list[torch.Tensor] = []
@@ -991,7 +1003,10 @@ class PatchWeightSyncer(WeightSyncer):
         self.param_names_need_sync = param_names_need_sync
         receiver_dtypes = metadata["receiver_dtypes"]
 
-        if set(state_dict.keys()) != set(self.ordered_keys):
+        state_keys = set(state_dict.keys())
+        if not state_keys.issubset(self.ordered_keys) or not set(
+            self.param_names_need_sync
+        ).issubset(state_keys):
             raise ValueError("Sender state dict keys do not match receiver keys")
 
         if self.init_sync_enabled:

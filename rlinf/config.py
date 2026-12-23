@@ -41,6 +41,7 @@ from rlinf.utils.placement import (
 from rlinf.utils.precision import (
     torch_dtype_from_precision as torch_dtype_from_precision,
 )
+from rlinf.workers.actor.backend import get_embodied_backend
 
 if TYPE_CHECKING:
     from megatron.core.model_parallel_config import ModelParallelConfig
@@ -1781,6 +1782,9 @@ def validate_embodied_cfg(cfg):
         cfg.runner.get("only_eval", False)
         or cfg.runner.get("task_type") == "embodied_eval"
     )
+    backend = get_embodied_backend(
+        OmegaConf.select(cfg, "actor.training_backend", default="")
+    )
     if only_eval:
         validate_only_eval_rollout_model(cfg.rollout.model)
     else:
@@ -1887,43 +1891,45 @@ def validate_embodied_cfg(cfg):
                 "algorithm.reward_type=chunk_level, got "
                 f"{algorithm_cfg.reward_type!r}."
             )
-        fsdp_cfg = cfg.actor.fsdp_config
-        if fsdp_cfg.strategy != "fsdp2":
-            raise ValueError(
-                "Expected actor.fsdp_config.strategy=fsdp2 for LingBot-VLA V2, "
-                f"got {fsdp_cfg.strategy!r}."
-            )
-        param_dtype = fsdp_cfg.mixed_precision.get("param_dtype", None)
-        if (
-            torch_dtype_from_precision(model_cfg.precision) != torch.float32
-            or torch_dtype_from_precision(param_dtype) != torch.bfloat16
-        ):
-            raise ValueError(
-                "LingBot-VLA V2 PPO keeps trainable weights in fp32 and computes "
-                "in bf16; expected actor.model.precision=fp32 and "
-                "actor.fsdp_config.mixed_precision.param_dtype=bf16, got "
-                f"{model_cfg.precision!r} and {param_dtype!r}."
-            )
-        if fsdp_cfg.mixed_precision.get("cast_forward_inputs", True):
-            raise ValueError(
-                "Expected actor.fsdp_config.mixed_precision.cast_forward_inputs="
-                "false for LingBot-VLA V2, which keeps its SDE samples in fp32."
-            )
+        if backend is None:
+            fsdp_cfg = cfg.actor.fsdp_config
+            if fsdp_cfg.strategy != "fsdp2":
+                raise ValueError(
+                    "Expected actor.fsdp_config.strategy=fsdp2 for LingBot-VLA V2, "
+                    f"got {fsdp_cfg.strategy!r}."
+                )
+            param_dtype = fsdp_cfg.mixed_precision.get("param_dtype", None)
+            if (
+                torch_dtype_from_precision(model_cfg.precision) != torch.float32
+                or torch_dtype_from_precision(param_dtype) != torch.bfloat16
+            ):
+                raise ValueError(
+                    "LingBot-VLA V2 PPO keeps trainable weights in fp32 and computes "
+                    "in bf16; expected actor.model.precision=fp32 and "
+                    "actor.fsdp_config.mixed_precision.param_dtype=bf16, got "
+                    f"{model_cfg.precision!r} and {param_dtype!r}."
+                )
+            if fsdp_cfg.mixed_precision.get("cast_forward_inputs", True):
+                raise ValueError(
+                    "Expected actor.fsdp_config.mixed_precision.cast_forward_inputs="
+                    "false for LingBot-VLA V2, which keeps its SDE samples in fp32."
+                )
 
     if not only_eval and algorithm_cfg.get("recompute_logprobs", False):
         # The actor-side recompute reshapes flat logprobs by ``action_dim`` for
         # the OpenVLA family and LingBot-VLA V2. OpenPI already returns the
         # action-token layout. GR00T rescores inside its training forward.
-        assert model_type in [
-            SupportedModel.OPENVLA,
-            SupportedModel.OPENVLA_OFT,
-            SupportedModel.OPENPI,
-            SupportedModel.LINGBOTVLAV2,
-        ], (
-            f"algorithm.recompute_logprobs supports "
-            f"{[SupportedModel.OPENVLA.value, SupportedModel.OPENVLA_OFT.value, SupportedModel.OPENPI.value, SupportedModel.LINGBOTVLAV2.value]}, "
-            f"got '{model_cfg.model_type}'."
-        )
+        if backend is None:
+            assert model_type in [
+                SupportedModel.OPENVLA,
+                SupportedModel.OPENVLA_OFT,
+                SupportedModel.OPENPI,
+                SupportedModel.LINGBOTVLAV2,
+            ], (
+                f"algorithm.recompute_logprobs supports "
+                f"{[SupportedModel.OPENVLA.value, SupportedModel.OPENVLA_OFT.value, SupportedModel.OPENPI.value, SupportedModel.LINGBOTVLAV2.value]}, "
+                f"got '{model_cfg.model_type}'."
+            )
         assert algorithm_cfg.get("adv_type", None) != "opd", (
             "algorithm.recompute_logprobs is not supported with adv_type=opd."
         )
@@ -1932,6 +1938,19 @@ def validate_embodied_cfg(cfg):
         if not isinstance(flag_value, bool):
             raise ValueError(
                 f"Expected bool for rollout.{bootstrap_flag}, got {flag_value!r}."
+            )
+    if not only_eval and cfg.get("actor", None) is not None:
+        gc_after_training = cfg.actor.get("gc_after_training", True)
+        if not isinstance(gc_after_training, bool):
+            raise ValueError(
+                f"Expected bool for actor.gc_after_training, got {gc_after_training!r}."
+            )
+    if cfg.get("rollout", None) is not None:
+        gc_after_weight_sync = cfg.rollout.get("gc_after_weight_sync", True)
+        if not isinstance(gc_after_weight_sync, bool):
+            raise ValueError(
+                "Expected bool for rollout.gc_after_weight_sync, "
+                f"got {gc_after_weight_sync!r}."
             )
     rollout_backend = cfg.rollout.get("rollout_backend", "huggingface")
     if (
@@ -2175,7 +2194,7 @@ def validate_embodied_cfg(cfg):
             "when runner.use_training_pipeline is True."
         )
 
-    if not only_eval:
+    if not only_eval and backend is None:
         loss_type = cfg.algorithm.loss_type
         loss_spec = _get_policy_loss_spec(loss_type)
         if loss_spec is not None and loss_spec.requires_value_head:
@@ -3700,8 +3719,20 @@ def _validate_ppo_clip_cfg(algorithm_cfg: DictConfig) -> None:
         )
 
 
-def validate_cfg(cfg: DictConfig) -> DictConfig:
+def validate_cfg(cfg: DictConfig, *, is_async: bool | None = None) -> DictConfig:
     load_user_extension_module()
+    if (
+        is_async is not None
+        and cfg.runner.task_type == "embodied"
+        and get_embodied_backend(cfg.actor.training_backend) is not None
+    ):
+        if "is_async" in cfg.runner and cfg.runner.is_async != is_async:
+            raise ValueError(
+                "runner.is_async conflicts with the selected entry point. "
+                f"Expected {is_async!r}, got {cfg.runner.is_async!r}."
+            )
+        with open_dict(cfg.runner):
+            cfg.runner.is_async = is_async
     OmegaConf.set_struct(cfg, True)
 
     with open_dict(cfg):
@@ -3816,7 +3847,14 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
                 task_type=cfg.runner.task_type,
             )
 
-    assert cfg.actor.training_backend in SUPPORTED_TRAINING_BACKENDS, (
+    backend = (
+        get_embodied_backend(cfg.actor.training_backend)
+        if cfg.runner.task_type == "embodied"
+        else None
+    )
+    assert (
+        cfg.actor.training_backend in SUPPORTED_TRAINING_BACKENDS or backend is not None
+    ), (
         f"Unsupported training_backend {cfg.actor.training_backend}. Supported training backends are {SUPPORTED_TRAINING_BACKENDS}."
     )
 
@@ -3833,7 +3871,7 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
         ), (
             f"padded_vocab_size ({cfg.actor.model.padded_vocab_size}) must be divisible by tensor_model_parallel_size ({cfg.actor.model.tensor_model_parallel_size})"
         )
-    elif cfg.actor.training_backend == "fsdp":
+    elif cfg.actor.training_backend == "fsdp" or backend is not None:
         component_placement = HybridComponentPlacement(cfg, Cluster())
         actor_world_size = component_placement.get_world_size("actor")
         assert (
@@ -3843,7 +3881,10 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
         ), (
             f"actor.global_batch_size ({cfg.actor.global_batch_size}) must be divisible by (actor.micro_batch_size ({cfg.actor.micro_batch_size}) * actor_world_size ({actor_world_size}))"
         )
-        cfg.actor = validate_fsdp_cfg(cfg.actor)
+        if backend is None:
+            cfg.actor = validate_fsdp_cfg(cfg.actor)
+        else:
+            cfg = backend.validator(cfg)
 
     if cfg.get("critic", None) is not None:
         if cfg.critic.use_critic_model and cfg.critic.training_backend == "megatron":

@@ -35,10 +35,11 @@ from rlinf.scheduler import Worker
 from rlinf.utils.metric_utils import compute_loss_mask
 
 
-def clear_memory(sync=True):
+def clear_memory(sync: bool = True, run_gc: bool = True) -> None:
     if sync:
         Worker.torch_platform.synchronize()
-    gc.collect()
+    if run_gc:
+        gc.collect()
     Worker.torch_platform.ipc_collect()
     Worker.torch_platform.empty_cache()
 

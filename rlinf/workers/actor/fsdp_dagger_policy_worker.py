@@ -30,6 +30,7 @@ from rlinf.data.schema.embodied_types import Trajectory
 from rlinf.data.storage.replay import TrajectoryReplayBuffer
 from rlinf.models.embodiment.base_policy import ForwardType
 from rlinf.scheduler import Channel, Worker
+from rlinf.scheduler.worker.worker import WorkerMeta
 from rlinf.utils import drq
 from rlinf.utils.distributed import all_reduce_dict
 from rlinf.utils.metric_utils import append_to_dict
@@ -38,7 +39,7 @@ from rlinf.utils.utils import clear_memory
 from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
 
 
-class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
+class DAggerMethods(metaclass=WorkerMeta):
     def __init__(self, cfg: DictConfig):
         super().__init__(cfg)
         self.replay_buffer = None
@@ -248,7 +249,7 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
             self.offload_param_and_grad()
             self.offload_optimizer()
         if self.cfg.actor.get("compile_model", False):
-            self.model = torch.compile(self.model, mode="default")
+            self.compile_training_models()
 
     def setup_dagger_components(self):
         """Initialize DAgger-specific replay buffer state."""
@@ -444,20 +445,19 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
             # Replay-buffer samples store model inputs under forward_inputs.
             if "forward_inputs" in batch:
                 batch = batch["forward_inputs"]
-            return self.model.prepare_dagger_sft_batch(batch)
-        return self.model.prepare_lerobot_sft_batch(batch)
+            return self.get_policy_model().prepare_dagger_sft_batch(batch)
+        return self.get_policy_model().prepare_lerobot_sft_batch(batch)
 
     @Worker.timer("forward_actor")
     def forward_actor(self, batch):
         """Run one supervised forward pass for DAgger."""
         data = self._prepare_sft_batch(batch)
-        use_action_chunk_loss = (
-            SupportedModel(self.cfg.actor.model.model_type) == SupportedModel.OPENPI
-        )
-        return self.model(
-            forward_type=ForwardType.SFT,
-            data=data,
-            use_action_chunk_loss=use_action_chunk_loss,
+        return self.forward_model(
+            {
+                "forward_type": ForwardType.SFT,
+                "data": data,
+                **self.get_dagger_forward_kwargs(),
+            }
         )
 
     @Worker.timer("update_one_epoch")
@@ -490,22 +490,17 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
         self.optimizer.zero_grad()
         gbs_actor_loss = []
         for mb_idx, batch in enumerate(train_micro_batch_list):
-            backward_ctx = self.before_micro_batch(
+            with self.before_micro_batch(
                 self.model,
                 is_last_micro_batch=(mb_idx + 1) == self.gradient_accumulation,
-            )
-            with self.amp_context:
-                actor_loss = self.forward_actor(batch["forward_inputs"])
-            actor_loss = actor_loss / self.gradient_accumulation
-            with backward_ctx:
-                self.grad_scaler.scale(actor_loss).backward()
+            ):
+                with self.forward_context():
+                    actor_loss = self.forward_actor(batch["forward_inputs"])
+                actor_loss = actor_loss / self.gradient_accumulation
+                self.backward(actor_loss)
             gbs_actor_loss.append(actor_loss.item() * self.gradient_accumulation)
 
-        actor_grad_norm = self.model.clip_grad_norm_(
-            max_norm=self.cfg.actor.optim.clip_grad
-        )
-        self.optimizer.step()
-        self.lr_scheduler.step()
+        actor_grad_norm = self.dagger_optimizer_step()
 
         return {
             "dagger/actor_loss": np.mean(gbs_actor_loss),
@@ -532,25 +527,18 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
         gbs_actor_loss = []
 
         for idx, batch in enumerate(train_micro_batch_list):
-            # set the gradient accumulation backward_ctx
-            backward_ctx = self.before_micro_batch(
+            with self.before_micro_batch(
                 self.model,
                 is_last_micro_batch=(idx + 1) == num_batches,
-            )
+            ):
+                with self.forward_context():
+                    actor_loss = self.forward_actor(batch)
 
-            with self.amp_context:
-                actor_loss = self.forward_actor(batch)
-
-            actor_loss = actor_loss / num_batches
-            with backward_ctx:
-                self.grad_scaler.scale(actor_loss).backward()
+                actor_loss = actor_loss / num_batches
+                self.backward(actor_loss)
             gbs_actor_loss.append(actor_loss.item() * num_batches)
 
-        actor_grad_norm = self.model.clip_grad_norm_(
-            max_norm=self.cfg.actor.optim.clip_grad
-        )
-        self.optimizer.step()
-        self.lr_scheduler.step()
+        actor_grad_norm = self.dagger_optimizer_step()
 
         with self._lerobot_loader_lock:
             self._data_epoch += 1
@@ -684,6 +672,42 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
         if self.enable_online_lerobot:
             self._archive_pending_lerobot_episodes()
 
+        self.save_dagger_training_state(save_base_path, step)
+        if not self.enable_online_lerobot:
+            buffer_save_path = os.path.join(
+                save_base_path, f"dagger_components/replay_buffer/rank_{self._rank}"
+            )
+            self.replay_buffer.save_checkpoint(buffer_save_path)
+
+    def load_checkpoint(self, load_base_path):
+        self.load_dagger_training_state(load_base_path)
+
+        if not self.enable_online_lerobot:
+            buffer_load_path = os.path.join(
+                load_base_path, f"dagger_components/replay_buffer/rank_{self._rank}"
+            )
+            self.replay_buffer.load_checkpoint(buffer_load_path)
+
+
+class EmbodiedDAGGERFSDPPolicy(DAggerMethods, EmbodiedFSDPActor):
+    def get_dagger_forward_kwargs(self) -> dict[str, bool]:
+        """Return native DAgger supervised-forward options."""
+        return {
+            "use_action_chunk_loss": SupportedModel(self.cfg.actor.model.model_type)
+            == SupportedModel.OPENPI
+        }
+
+    def dagger_optimizer_step(self) -> torch.Tensor:
+        """Clip and step the native DAgger optimizer and scheduler."""
+        actor_grad_norm = self.model.clip_grad_norm_(
+            max_norm=self.cfg.actor.optim.clip_grad
+        )
+        self.optimizer.step()
+        self.lr_scheduler.step()
+        return actor_grad_norm
+
+    def save_dagger_training_state(self, save_base_path: str, step: int) -> None:
+        """Save native model, optimizer, and scheduler state."""
         self._strategy.save_checkpoint(
             model=self.model,
             optimizers=[self.optimizer],
@@ -693,13 +717,9 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
             if self.cfg.actor.fsdp_config.use_orig_params
             else "dcp",
         )
-        if not self.enable_online_lerobot:
-            buffer_save_path = os.path.join(
-                save_base_path, f"dagger_components/replay_buffer/rank_{self._rank}"
-            )
-            self.replay_buffer.save_checkpoint(buffer_save_path)
 
-    def load_checkpoint(self, load_base_path):
+    def load_dagger_training_state(self, load_base_path: str) -> None:
+        """Load native model, optimizer, and scheduler state."""
         self._strategy.load_checkpoint(
             model=self.model,
             optimizers=[self.optimizer],
@@ -709,9 +729,3 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
             if self.cfg.actor.fsdp_config.use_orig_params
             else "dcp",
         )
-
-        if not self.enable_online_lerobot:
-            buffer_load_path = os.path.join(
-                load_base_path, f"dagger_components/replay_buffer/rank_{self._rank}"
-            )
-            self.replay_buffer.load_checkpoint(buffer_load_path)

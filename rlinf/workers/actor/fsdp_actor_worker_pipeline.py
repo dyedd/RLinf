@@ -21,6 +21,7 @@ import torch
 from omegaconf import DictConfig
 
 from rlinf.scheduler import Channel, CommMapper, Worker
+from rlinf.scheduler.worker.worker import WorkerMeta
 from rlinf.utils.distributed import all_reduce_dict
 from rlinf.utils.metric_utils import compute_rollout_metrics
 from rlinf.utils.utils import unpack_batch
@@ -33,7 +34,7 @@ class GlobalBatchState:
     train_count: int = 0
 
 
-class PipelineEmbodiedFSDPActor(EmbodiedFSDPActor):
+class PipelineMethods(metaclass=WorkerMeta):
     def __init__(self, cfg: DictConfig):
         super().__init__(cfg)
         self.micro_batches_per_step = self.compute_micro_batches(
@@ -158,7 +159,7 @@ class PipelineEmbodiedFSDPActor(EmbodiedFSDPActor):
             self.finish_global_batch(metrics)
             global_batch.train_count += 1
             global_batches[global_batch.train_count].append(global_batch)
-        self.lr_scheduler.step()
+        self.step_scheduler()
 
         rollout_metric_batch = {
             key: torch.cat(
@@ -203,3 +204,7 @@ class PipelineEmbodiedFSDPActor(EmbodiedFSDPActor):
             f"({per_rank_micro_batch_samples})."
         )
         return total_rollout_samples // per_rank_micro_batch_samples
+
+
+class PipelineEmbodiedFSDPActor(PipelineMethods, EmbodiedFSDPActor):
+    pass

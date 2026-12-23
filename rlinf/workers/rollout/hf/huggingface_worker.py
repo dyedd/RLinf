@@ -47,7 +47,7 @@ from rlinf.data.schema.embodied_types import (
 from rlinf.envs.layout import EnvLayout, EnvSpec
 from rlinf.hybrid_engines.weight_syncer import WeightSyncer
 from rlinf.models import get_model
-from rlinf.models.embodiment.base_policy import BasePolicy
+from rlinf.models.embodiment.base_policy import BasePolicy, PredictionKwargs
 from rlinf.scheduler import (
     Channel,
     Cluster,
@@ -223,6 +223,7 @@ class MultiStepRolloutWorker(Worker):
 
         if self.cfg.rollout.get("seed", None) is not None:
             torch.manual_seed(int(self.cfg.rollout.seed) + self._rank)
+        self.rollout_model_config = rollout_model_config
         self.hf_model: BasePolicy = get_model(rollout_model_config)
         if self.value_only_bootstrap and getattr(
             type(self.hf_model), "predict_value_batch", None
@@ -259,6 +260,7 @@ class MultiStepRolloutWorker(Worker):
                 self.model_cfg,
                 rlt_feature_model_config=rlt_feature_model_config,
             )
+            self.expert_model_config = expert_model_config
             self.expert_model = get_model(expert_model_config)
 
             if self.cfg.runner.get("expert_ckpt_path", None):
@@ -609,29 +611,21 @@ class MultiStepRolloutWorker(Worker):
             init_beta * (self._dagger_sampling_params["beta_decay"] ** epoch_index),
         )
 
-    @Worker.timer("predict")
-    def predict(
+    def get_predict_action_kwargs(
         self,
-        env_obs: dict[str, Any],
-        mode: Literal["train", "eval"] = "train",
+        policy_model: torch.nn.Module,
+        model_config: DictConfig,
+        mode: str,
         policy_kwargs: dict[str, Any] | None = None,
-        dagger_beta: float | None = None,
-    ) -> tuple[torch.Tensor, dict[str, Any]]:
-        """Act on one batch of observations.
-
-        Args:
-            env_obs: Observations of envs that share their policy fields.
-            mode: Whether the batch comes from training or evaluation envs.
-            policy_kwargs: The envs' :attr:`EnvSpec.POLICY_FIELDS`, passed to
-                the policy's ``predict_action_batch``.
-        """
+    ) -> PredictionKwargs:
+        """Resolve prediction options on the policy used for this call."""
         kwargs = (
             self._train_sampling_params
             if mode == "train"
             else self._eval_sampling_params
         )
 
-        model_type = SupportedModel(self.model_cfg.model_type)
+        model_type = SupportedModel(model_config.model_type)
         if model_type in [
             SupportedModel.OPENPI,
             SupportedModel.PI0_FAST,
@@ -664,8 +658,29 @@ class MultiStepRolloutWorker(Worker):
             SupportedModel.FLOW_POLICY,
             SupportedModel.MLP_POLICY,
         ]:
-            kwargs["return_obs"] = not hasattr(self.hf_model, "q_head")
+            kwargs["return_obs"] = not hasattr(policy_model, "q_head")
 
+        predict_action_kwargs = getattr(policy_model, "predict_action_kwargs", None)
+        if predict_action_kwargs is None:
+            return kwargs
+        return predict_action_kwargs(mode=mode, default_kwargs=kwargs)
+
+    @Worker.timer("predict")
+    def predict(
+        self,
+        env_obs: dict[str, Any],
+        mode: Literal["train", "eval"] = "train",
+        policy_kwargs: dict[str, Any] | None = None,
+        dagger_beta: float | None = None,
+    ) -> tuple[torch.Tensor, dict[str, Any]]:
+        """Act on one batch of observations.
+
+        Args:
+            env_obs: Observations of envs that share their policy fields.
+            mode: Whether the batch comes from training or evaluation envs.
+            policy_kwargs: The envs' :attr:`EnvSpec.POLICY_FIELDS`, passed to
+                the policy's ``predict_action_batch``.
+        """
         only_save_expert = self.algorithm_cfg.get("dagger", {}).get(
             "only_save_expert", True
         )
@@ -687,13 +702,17 @@ class MultiStepRolloutWorker(Worker):
             if use_expert:
                 actions, result = self.expert_model.predict_action_batch(
                     env_obs=env_obs,
-                    **kwargs,
+                    **self.get_predict_action_kwargs(
+                        self.expert_model, self.expert_model_config, mode, policy_kwargs
+                    ),
                 )
                 expert_label_flag = True
             else:
                 actions, result = self.hf_model.predict_action_batch(
                     env_obs=env_obs,
-                    **kwargs,
+                    **self.get_predict_action_kwargs(
+                        self.hf_model, self.rollout_model_config, mode, policy_kwargs
+                    ),
                 )
 
             # Decide re-label or not
@@ -706,7 +725,9 @@ class MultiStepRolloutWorker(Worker):
             ):
                 _, expert_result = self.expert_model.predict_action_batch(
                     env_obs=env_obs,
-                    **kwargs,
+                    **self.get_predict_action_kwargs(
+                        self.expert_model, self.expert_model_config, mode, policy_kwargs
+                    ),
                 )
                 expert_forward_inputs = expert_result["forward_inputs"]
                 expert_target = expert_forward_inputs["model_action"]
