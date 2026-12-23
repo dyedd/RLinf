@@ -257,6 +257,7 @@ def test_predict_hook_and_environment_decode_run_once(
         policy,
         "prepare_observation",
         lambda observation, mode: ObservationBatch(inputs=inputs, mode=mode),
+        raising=False,
     )
     decode_calls: list[torch.Tensor] = []
 
@@ -268,7 +269,7 @@ def test_predict_hook_and_environment_decode_run_once(
         decoded[:, :, -1] = torch.tensor([0.25, 0.75])[:, None]
         return decoded
 
-    monkeypatch.setattr(policy, "decode_actions", decode_actions)
+    monkeypatch.setattr(policy, "decode_actions", decode_actions, raising=False)
     root_calls: list[str] = []
     bridge.register_forward_pre_hook(
         lambda module, arguments: root_calls.append("bridge")

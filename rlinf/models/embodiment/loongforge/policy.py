@@ -588,7 +588,7 @@ class LoongForgePolicy(nn.Module, BasePolicy):
         if callable(custom_decode):
             return custom_decode(actions, observation)
         if self._native_family in ("gr00t_n1_6", "gr00t_n1_7"):
-            from loongforge.data.embodied.gr00t_n1_6.transforms.gr00t_collator import (
+            from loongforge.data.embodied.transforms.gr00t_rl import (
                 decode_gr00t_actions,
             )
 
@@ -989,7 +989,7 @@ class LoongForgePolicy(nn.Module, BasePolicy):
         if callable(custom_lerobot):
             return custom_lerobot(lerobot_batch)
         if self._native_family in ("gr00t_n1_6", "gr00t_n1_7"):
-            from loongforge.data.embodied.gr00t_n1_6.transforms.gr00t_collator import (
+            from loongforge.data.embodied.transforms.gr00t_rl import (
                 encode_gr00t_supervised_targets,
             )
 
@@ -1035,9 +1035,11 @@ def build_policy(
 ) -> LoongForgePolicy:
     """Build the registered model and prepare the requested RLinf policy role."""
     options = PolicyConfig.model_validate(OmegaConf.to_container(cfg, resolve=True))
-    spec = get_recipes().get(options.model_type) or resolve_model_recipe(
-        options.model_type
-    )
+    spec = get_recipes().get(options.model_type)
+    if spec is None and not (
+        options.model_type == "dreamzero" and options.embodiment_tag == "libero_sim"
+    ):
+        spec = resolve_model_recipe(options.model_type)
     policy, action_noise_scale = build_policy_module(
         options,
         spec=spec,
