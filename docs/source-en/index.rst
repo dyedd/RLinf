@@ -170,6 +170,7 @@ Why RLinf
   Add a Model <rst_source/extending/models/index>
   Add a Reward <rst_source/extending/rewards/index>
   Add an Algorithm <rst_source/extending/new_algorithm>
+  LoongForge Engine <rst_source/extending/loongforge>
 
 .. toctree::
   :caption: Concepts & Reference

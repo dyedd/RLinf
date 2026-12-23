@@ -72,6 +72,7 @@ jobs:
               - 'rlinf/utils/**'
               - 'rlinf/models/tokenization/**'
               - 'rlinf/workers/actor/__init__.py'
+              - 'rlinf/workers/actor/backend.py'
               - 'rlinf/workers/reward/*.py'
               - 'rlinf/workers/rollout/**'
               - 'rlinf/hybrid_engines/**'
@@ -106,6 +107,7 @@ jobs:
               - 'rlinf/workers/actor/fsdp_sac_policy_worker.py'
               - 'rlinf/workers/actor/embodied_fsdp_actor_worker.py'
               - 'rlinf/workers/actor/fsdp_supermimic_policy_worker.py'
+              - 'rlinf/workers/actor/loongforge_actor_worker.py'
               - 'rlinf/workers/env/**'
               - 'rlinf/workers/rollout/hf/**'
               - 'rlinf/models/embodiment/**'
@@ -120,6 +122,10 @@ jobs:
               - 'examples/embodiment/config/*/**'
               # The SuperMimic CI configs build on this recipe.
               - 'examples/embodiment/config/supermimic*.yaml'
+              - 'examples/embodiment/config/libero_spatial_ppo_dreamzero_5b.yaml'
+              - 'examples/embodiment/config/loongforge_ppo_dreamzero_5b.yaml'
+              - 'examples/embodiment/config/loongforge_ppo_gr00t_n1d6.yaml'
+              - 'examples/embodiment/config/loongforge_ppo_gr00t_n1d7.yaml'
               - 'examples/diffusion/**'
               - 'examples/reward/**'
               - 'tests/e2e_tests/embodied/**'
@@ -223,6 +229,8 @@ jobs:
               - 'toolkits/rlt/**'
               - 'rlinf/robotics/**'
               - 'rlinf/models/embodiment/openpi/**'
+              - 'rlinf/models/embodiment/dreamzero/**'
+              - 'rlinf/models/embodiment/loongforge/**'
               # Unit tests import env modules directly (robot task envs, the
               # real-world compatibility suite, maniskill offload, delay
               # sampler), so env changes have to trigger this job.
@@ -243,6 +251,7 @@ jobs:
               - 'evaluations/supermimic/*.yaml'
               - 'rlinf/workers/actor/fsdp_actor_worker_pipeline.py'
               - 'rlinf/workers/actor/fsdp_art_policy_worker.py'
+              - 'rlinf/workers/actor/loongforge_actor_worker.py'
               # The agent loop, rollout buffer, agentic tokenizer, Megatron MA actor
               # and async agent runner have unit tests that import them.
               - 'rlinf/agents/**'

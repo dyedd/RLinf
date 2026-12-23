@@ -170,6 +170,7 @@
   新增模型 <rst_source/extending/models/index>
   新增 Reward <rst_source/extending/rewards/index>
   新增算法 <rst_source/extending/new_algorithm>
+  LoongForge 引擎 <rst_source/extending/loongforge>
 
 .. toctree::
   :caption: 原理与参考

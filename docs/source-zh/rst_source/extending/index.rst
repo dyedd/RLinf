@@ -110,3 +110,9 @@
       :link-type: doc
 
       注册自定义 Advantage 函数与 Policy Loss 函数。
+
+   .. grid-item-card:: LoongForge 引擎
+      :link: loongforge
+      :link-type: doc
+
+      用 LoongForge 的 DDP/FSDP2 引擎训练 LF policy。

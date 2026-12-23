@@ -110,3 +110,9 @@ Choose an Extension Area
       :link-type: doc
 
       Register custom advantage estimators and policy loss functions.
+
+   .. grid-item-card:: LoongForge Engine
+      :link: loongforge
+      :link-type: doc
+
+      Train LF policies with LoongForge's DDP/FSDP2 engine.

@@ -60,5 +60,9 @@ def register_embodied_backend(
 
 
 def get_embodied_backend(name: str) -> EmbodiedBackend | None:
-    """Return an external embodied backend registration, if present."""
+    """Load the selected builtin backend or return an external registration."""
+    if name == "loongforge" and name not in EMBODIED_BACKENDS:
+        from rlinf.hybrid_engines.loongforge.extension import register
+
+        register()
     return EMBODIED_BACKENDS.get(name)
