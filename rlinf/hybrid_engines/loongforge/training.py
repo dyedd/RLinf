@@ -166,6 +166,13 @@ class LoongForgeActorRuntime(metaclass=WorkerMeta):
             freeze_modules(model, self.engine.training_args.freeze_modules)
         return model
 
+    def _syncer_filters_frozen_params(self) -> bool:
+        return (
+            isinstance(self.weight_syncer, PatchWeightSyncer)
+            and self.weight_syncer.init_sync_enabled
+            and self.weight_syncer.init_sync_prefixes is None
+        )
+
     def setup_model_and_optimizer(self) -> None:
         model = self.model_provider_func()
         validate_policy_capabilities(model, self.cfg)
@@ -176,11 +183,7 @@ class LoongForgeActorRuntime(metaclass=WorkerMeta):
             raise ValueError(
                 "critic_warmup_steps requires trainable value_head parameters."
             )
-        if (
-            isinstance(self.weight_syncer, PatchWeightSyncer)
-            and self.weight_syncer.init_sync_enabled
-            and self.weight_syncer.init_sync_prefixes is None
-        ):
+        if self._syncer_filters_frozen_params():
             self.param_names_need_sync = collect_param_names_need_sync(model)
         else:
             self.param_names_need_sync = list(model.state_dict())

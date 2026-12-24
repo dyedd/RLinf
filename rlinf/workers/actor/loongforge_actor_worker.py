@@ -30,7 +30,6 @@ from rlinf.hybrid_engines.loongforge.nft import LoongForgeNFTLifecycle
 from rlinf.hybrid_engines.loongforge.rlt import LoongForgeRLTCheckpoint
 from rlinf.hybrid_engines.loongforge.sac import LoongForgeSACLifecycle
 from rlinf.hybrid_engines.loongforge.training import LoongForgeActorRuntime
-from rlinf.hybrid_engines.weight_syncer.patch_syncer import PatchWeightSyncer
 from rlinf.scheduler.worker.worker import Worker
 from rlinf.workers.actor.async_fsdp_dagger_policy_worker import AsyncDAggerMethods
 from rlinf.workers.actor.async_fsdp_sac_policy_worker import AsyncSACMethods
@@ -55,13 +54,6 @@ class GlobalStepPolicy(Protocol):
 
 
 class LoongForgeEmbodiedActor(EmbodiedActorMethods, LoongForgeActorRuntime, Worker):
-    def _syncer_filters_frozen_params(self) -> bool:
-        return (
-            isinstance(self.weight_syncer, PatchWeightSyncer)
-            and self.weight_syncer.init_sync_enabled
-            and self.weight_syncer.init_sync_prefixes is None
-        )
-
     def get_rollout_state_dict(self) -> dict[str, torch.Tensor]:
         export_fn = self.engine.export_weights
         supports_trainable_only = (
