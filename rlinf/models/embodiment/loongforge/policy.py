@@ -19,7 +19,6 @@
 
 from __future__ import annotations
 
-import os
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -56,12 +55,11 @@ from rlinf.models.embodiment.base_policy import BasePolicy, ForwardType
 
 from . import get_recipes
 from .action_policy import (
-    ActionPolicy,
     EnvironmentObservation,
     LeRobotSupervisedBatch,
     PolicyRole,
 )
-from .builder import build_policy_module
+from .builder import build_policy_module, resolve_dreamzero_tokenizer_path
 
 if TYPE_CHECKING:
     from loongforge.data.embodied.dreamzero.builder import (
@@ -286,14 +284,9 @@ class LoongForgePolicy(nn.Module, BasePolicy):
                 ) = load_dreamzero_q99_stats(stats_path, rl_config.embodiment_tag)
 
     def _resolve_dreamzero_tokenizer_path(self, rl_config: RLModelConfig) -> str:
-        if rl_config.tokenizer_path:
-            return rl_config.tokenizer_path
-        env_tokenizer = os.environ.get("TOKENIZER_PATH", "").strip()
-        if env_tokenizer:
-            return env_tokenizer
-        wan22_dir = os.environ.get("WAN22_CKPT_DIR", "").strip()
-        if wan22_dir:
-            return f"{wan22_dir}/google/umt5-xxl"
+        resolved = resolve_dreamzero_tokenizer_path(rl_config.tokenizer_path)
+        if resolved:
+            return resolved
         model_cfg = getattr(self.policy, "config", None)
         text_encoder_path = str(
             getattr(model_cfg, "text_encoder_pretrained_path", "") or ""
@@ -359,9 +352,7 @@ class LoongForgePolicy(nn.Module, BasePolicy):
 
     @property
     def chunk_only(self) -> bool:
-        return isinstance(self.policy, ActionPolicy) or bool(
-            getattr(self.policy, "chunk_only", False)
-        )
+        return bool(getattr(self.policy, "chunk_only", False))
 
     @property
     def supports_nft(self) -> bool:

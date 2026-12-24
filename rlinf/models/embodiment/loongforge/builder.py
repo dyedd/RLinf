@@ -49,6 +49,7 @@ if TYPE_CHECKING:
 __all__ = [
     "build_from_recipe",
     "extract_action_noise_scale",
+    "resolve_dreamzero_tokenizer_path",
     "resolve_dreamzero_host_inputs",
     "build_policy_module",
 ]
@@ -133,6 +134,19 @@ def extract_action_noise_scale(
     return cleaned, float(raw_scale)
 
 
+def resolve_dreamzero_tokenizer_path(explicit_path: str | None) -> str | None:
+    """Resolve DreamZero tokenizer path from explicit value or host env vars."""
+    if explicit_path:
+        return explicit_path
+    env_tokenizer = os.environ.get("TOKENIZER_PATH", "").strip()
+    if env_tokenizer:
+        return env_tokenizer
+    wan22_dir = os.environ.get("WAN22_CKPT_DIR", "").strip()
+    if wan22_dir:
+        return f"{wan22_dir}/google/umt5-xxl"
+    return None
+
+
 def resolve_dreamzero_host_inputs(
     options: PolicyConfig, *, recipe_path: str | None
 ) -> tuple[str | None, dict[str, JsonValue], str | None]:
@@ -159,13 +173,7 @@ def resolve_dreamzero_host_inputs(
             f"{wan21_dir}/models_clip_open-clip-xlm-roberta-large-vit-huge-14.pth"
         )
 
-    tokenizer_path = options.tokenizer_path
-    if not tokenizer_path:
-        env_tokenizer = os.environ.get("TOKENIZER_PATH", "").strip()
-        if env_tokenizer:
-            tokenizer_path = env_tokenizer
-        elif wan22_dir:
-            tokenizer_path = f"{wan22_dir}/google/umt5-xxl"
+    tokenizer_path = resolve_dreamzero_tokenizer_path(options.tokenizer_path)
     return resolved_recipe, model_options, tokenizer_path
 
 
